@@ -138,31 +138,7 @@ def get_tests() -> list:
             expect_fail=True,
             requires=["ghdl"],
         ),
-        # Issue #411. A local first assigned inside a runtime if (if/else or ternary) is
-        # unknown after the if; native simulation runs both as a mux.
-        Test(
-            "if_branch_local_known_issue",
-            "known_issues",
-            [PYPELINEC, INST_DIR / "if_branch_local_design.py", "--comb", "--no_synth"],
-            needs_out_dir=True,
-            expect_fail=True,
-        ),
     ]
-    # Issue #411's constant form: a local assigned a constant in each arm of a
-    # runtime if (if/else or ternary) holds the else arm's constant in hardware;
-    # native simulation runs the arm taken. pypeline_sim_debug reports MISMATCH.
-    for form in ("if", "ternary"):
-        tests.append(
-            Test(
-                name=f"if_branch_const_{form}_known_issue",
-                category="known_issues",
-                cmd=[PYPELINE_SIM_DEBUG, INST_DIR / "if_branch_const_design.py",
-                     "--sim", "--comb", "--run", "all", "-D", f"FORM={form}"],
-                needs_out_dir=True,
-                expect_fail=True,
-                requires=["ghdl"],
-            )
-        )
     # Look-alike plain factory arguments ("1" and 1, a list and a tuple, strings
     # equal after sanitizing) give a factory's struct one canonical name with two
     # identities, and elaboration stops with "Conflicting definitions". Each form

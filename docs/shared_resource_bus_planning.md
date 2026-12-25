@@ -957,10 +957,9 @@ source.
 These known issues are not in the way. Code in the usual style doesn't meet them, and fixing
 them wouldn't change it:
 
-- [#425](issues_inventory.md#issue-425), [#411](issues_inventory.md#issue-411),
-  [#353](issues_inventory.md#issue-353) and [#460](issues_inventory.md#issue-460): one type
-  per local, locals declared before an `if`, and one line for each use of a stateful
-  function, outside `if`s and ternaries.
+- [#425](issues_inventory.md#issue-425), [#353](issues_inventory.md#issue-353) and
+  [#460](issues_inventory.md#issue-460): one type per local, and one line for each use of a
+  stateful function, outside `if`s and ternaries.
 - [#410](issues_inventory.md#issue-410): the VHDL leaves out a function whose result is
   unused, with its `sim_assert`s. The library uses the result of its `always_ready` check.
 - [#455](issues_inventory.md#issue-455) and [#454](issues_inventory.md#issue-454): interface

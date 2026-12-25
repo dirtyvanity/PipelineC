@@ -107,7 +107,6 @@ example to place the entry.
 | [#436](#issue-436) | Python | A `scope=` operator registration outlives its scope function and attaches to an unrelated function that reuses its address | Yes, in process |
 | [#460](#issue-460) | Python | A stateful function in a ternary arm or `and`/`or` operand that Python skips advances every cycle in hardware | Yes, GHDL |
 | [#425](#issue-425) | Python | A local declared again does not start fresh, and a binding of another type is not rejected | Yes, native and GHDL |
-| [#411](#issue-411) | Python | A local first assigned inside a runtime `if` (or by a ternary) is unknown after the `if`; when the arms assign constants, the hardware holds the last arm's | Yes, GHDL for constants |
 | [#416](#issue-416) | Python | A wire that only a simulation-only `@MAIN` reads gets no port, so synthesis drops the hardware that computes it; one that only such a `@MAIN` drives stops elaboration | Yes |
 | [#456](#issue-456) | Python | Two names of one scope that become one VHDL name are accepted: locals, struct fields or global wires equal once made legal VHDL (`x`, `x_`) merge into one, and struct fields or global wires that differ only in case give invalid VHDL | Yes, GHDL |
 | [#470](#issue-470) | Python | `INTRF_ASSIGN` with one part of a port, inside a hardware function, leaves an input's ready undriven when that input has the part's name; other forms stop the build | Yes, native and GHDL |
@@ -454,52 +453,6 @@ example to place the entry.
     simulators truncate.
   - For a value of another type, use another name or a field of a declared results
     struct. The memory map keeps each device's result this way.
-
-### Issue #411
-
-**[a local first assigned inside a runtime `if` is unknown after the `if`][i411]**
-
-- **Front ends:** Python.
-- **What happens:**
-  - A name that does not exist before a runtime `if`, and is assigned in both of
-    its arms, is unknown after the `if`. Elaboration stops with
-    `ElaborationError: Unknown name 'value'`, which does not say why. Annotating the
-    assignment in each arm (`value: uint8_t = a`) does not help. A ternary that
-    introduces a name, `value = a if sel else b`, fails the same way, because it
-    lowers to the same `if`. The code is valid Python, and native simulation runs it
-    as a mux. A compile-time constant condition is not affected.
-  - When the arms assign constants (`k = 3` and `k = 4`, or `k = 3 if count > 1
-    else 4`), elaboration does not stop: after the `if` the name holds the else
-    arm's constant every cycle in hardware, while native simulation takes the arm the
-    condition picks (GHDL prints `k=4` where native simulation prints `k=3`). From the
-    code, the same holds for a name that was a constant before the `if`, and for
-    every later use of the name, such as an index (`MODULES[k].port`).
-- **Where to look:** `FuncElaborator._elab_if`. Its `_collect_new` skips every
-  variable that is not in the pre-`if` environment (`env_snap`), so no mux is
-  emitted for it, and the restored environment does not contain it.
-  `FuncElaborator._elab_assign` lowers a runtime ternary into that `if`. For
-  constants, `_elab_assign` binds the right-hand side into `const_env` whenever the
-  name is not a hardware local, and `_elab_if` neither snapshots nor merges
-  `const_env`, so each arm's bindings land in turn. A fix
-  can mux a name that both arms assign and give it the arms' common type, and
-  reject a name assigned in only one arm with a message that names it. It must
-  keep the width checks on the two arms. Constants the arms disagree on must become
-  hardware (or an error), while a constant both arms agree on, and any binding under a
-  constant condition, stays an elaboration-time value. A module can't be muxed:
-  binding one inside a runtime `if` is already an `ElaborationError`.
-- **Reproduce:** the [design](../src/tests/pypeline_tests/inst/if_branch_local_design.py)
-  has an `if`/`else` and a ternary MAIN. It is registered as
-  `known_issues:if_branch_local_known_issue` (XFAIL while the bug is present). The
-  constant form's [design](../src/tests/pypeline_tests/inst/if_branch_const_design.py)
-  is registered as `known_issues:if_branch_const_if_known_issue` and
-  `if_branch_const_ternary_known_issue`, native simulation against GHDL (XFAIL while
-  they differ). After a fix, check both selector values in native simulation and
-  GHDL, then promote the reproducers to normal coverage.
-- **Workaround:** declare the local before the `if` (`value: uint8_t`). For a
-  ternary, annotate the assignment (`value: uint8_t = a if sel else b`). For constant
-  arms, declare the local first (`k: uint8_t`), for a ternary too: annotating a
-  constant ternary (`k: uint8_t = 3 if c else 4`) fails because its arms have
-  different widths.
 
 ### Issue #416
 
@@ -1803,7 +1756,6 @@ example to place the entry.
 [i405]: https://github.com/JulianKemmerer/PipelineC/issues/405
 [i406]: https://github.com/JulianKemmerer/PipelineC/issues/406
 [i410]: https://github.com/JulianKemmerer/PipelineC/issues/410
-[i411]: https://github.com/JulianKemmerer/PipelineC/issues/411
 [i414]: https://github.com/JulianKemmerer/PipelineC/issues/414
 [i416]: https://github.com/JulianKemmerer/PipelineC/issues/416
 [i425]: https://github.com/JulianKemmerer/PipelineC/issues/425

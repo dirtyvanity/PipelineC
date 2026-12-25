@@ -400,11 +400,11 @@ hardware-typed input or a previously elaborated expression — the `eval()` insi
 `_try_eval_const` raises a `NameError`, the const path fails, and hardware synthesis
 proceeds instead.
 
-`_elab_if` snapshots `env` around a runtime `if`'s arms, but not `const_env`: each arm's
-constant bindings land in it in turn, so a name the arms assign different constants
-holds the else arm's after the `if`, while native simulation runs the arm taken
-([#411](issues_inventory.md#issue-411)). For a module, which hardware can't pick at run
-time, the const path raises instead
+`_elab_if` snapshots `const_env` with `env` around a runtime `if`'s arms. After the `if`,
+a constant both arms agree on stays an elaboration-time value, and any other becomes
+hardware when it is read
+([Names First Assigned Inside an `if`](#names-first-assigned-inside-an-if)). For a module,
+which hardware can't pick at run time, the const path raises instead
 ([wire access](#wire-access-in-hardware-function-bodies)).
 
 ### `_try_eval_const` — the Elaboration/Hardware Boundary
@@ -1092,18 +1092,47 @@ producing a `uint1_t` wire before continuing. This mirrors the `!= 0` wrapping t
 truthiness: `num=2` (bit[0]=0 but `num != 0`) evaluates as true, not as bit[0].
 
 Both branches elaborate **into the same `logic` object** — wires and submodule instances
-accumulate permanently. Only `env` and `wire_aliases_over_time` are snapshot/restored, so
-the hardware graph is additive across both branches while the alias view remains consistent.
+accumulate permanently. Only `env`, `const_env`, `joins` and `wire_aliases_over_time` are
+snapshot/restored, so the hardware graph is additive across both branches while the alias
+view remains consistent.
 
 ### Names First Assigned Inside an `if`
 
 Step 12 collects only variables that exist in `env_snap`: `_collect_new` skips every
-name first assigned inside the `if`, and step 11's restore drops it. Such a name is
-therefore local to its arm, as a C block variable is. That holds even when both arms
-assign it, with the same annotated type, which Python and native simulation accept.
-A later read stops with `Unknown name`, which does not say why. This is a
-[#411](issues_inventory.md#issue-411).
-A name declared before the `if` (`value: uint8_t`) is muxed normally.
+name first assigned inside the `if`, and step 11's restore drops it. `_join_locals` then
+binds each of those names, and each one that was an elaboration-time constant before the
+`if`, to what the arms left in it:
+
+| After the arms | The name is |
+|---|---|
+| the same constant, by `_same_constant` (equal, and of the same type throughout) | still in `const_env` |
+| two values, or a value in one arm only | a `_BranchJoin` in `self.joins`, with no hardware yet |
+
+A join is resolved when a statement reads the name (`_resolve_joins_read_by`, before the
+statement elaborates) and dropped when one assigns it whole. Most of them are never read:
+a loop variable, an index each arm works out for itself, a string for a `sim_print`. These
+need not be values that hardware can hold, and building a mux for each would change the
+hardware of designs that work.
+
+`_resolve_join` builds one MUX per runtime `if` that chose the value, all of one C type:
+
+- The arms' hardware values, structs and enum members must have the same type. A plain
+  constant takes that type and must fit in it.
+- With plain constants only, the type is the smallest that holds them all
+  (`_infer_const_ctype`). The user wrote no width, so a later assignment of a value it
+  can't hold is an error (`_const_typed_locals`), not a truncation.
+- A name that some path leaves unassigned is an error, as is a value hardware can't select
+  (a string, a type). Each names the local and the `if`, and says to declare the local
+  before it.
+
+The MUX uses the values the arms had at the `if`, which the join keeps (`env` and alias
+entries of that local), so a wire read later is not affected by assignments in between.
+A read inside a later arm resolves the join for that arm only. `_join_of_wire` maps the
+wire back to its join, so that a constant can still take the type of the other arm's
+value after the `if`. `_prescan_branches` applies the same rule to constants in the
+pre-scan for written global wires.
+
+A name declared before the `if` (`value: uint8_t`) is muxed by step 14.
 
 ### Clock Enable Propagation Through `if`
 

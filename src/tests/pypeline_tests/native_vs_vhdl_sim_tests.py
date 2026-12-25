@@ -49,6 +49,12 @@ COMB_TEST_FILES = [
     ("context_sim_test.py", INST_DIR, []),
     # Match case probes and self-checks across native simulation and generated VHDL.
     ("match_test.py", INST_DIR, []),
+    # A local first assigned inside a runtime `if` (if/else, ternary, elif,
+    # match, nested) is a mux after it, for each kind of value (#411).
+    ("if_branch_local_test.py", INST_DIR, []),
+    # The same with a constant in each arm: the hardware holds the constant of
+    # the arm taken, not the last arm's (#411).
+    ("if_branch_const_test.py", INST_DIR, []),
     # == and != between an unsigned integer and an enum: the generated
     # comparison compiles in GHDL and agrees with native simulation.
     ("enum_int_compare_test.py", INST_DIR, []),

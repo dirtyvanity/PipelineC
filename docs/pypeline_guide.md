@@ -733,15 +733,22 @@ def abs_val(x: int32_t) -> int32_t:
 > inside an `if`/`else` branch. To make a value conditional, assign to a variable in
 > each branch (as above) and return it once at the end.
 
-> ⚠ **Declare the variable before the `if` or `match`.** A local first assigned inside the arms
-> of either runtime statement is unknown after it, even when every arm assigns it, and the
-> build stops with `Unknown name`. Native simulation accepts it. Write
-> `result: int32_t` (or `result: int32_t = x`, as above) first. A ternary that
-> introduces a name, `out = a if c else b`, needs its annotation for the same reason.
-> When the arms assign constants instead (`k = 3` and `k = 4`, or `k = 3 if c else 4`),
-> the build doesn't stop: the hardware always holds the last arm's constant, while
-> native simulation follows the condition. Declaring `k: uint8_t` first fixes this too.
-> See [#411](issues_inventory.md#issue-411).
+A local can also be assigned for the first time inside the arms of an `if` or `match`, or
+by a ternary (`out = a if c else b`), and read after it. Every path has to assign it, and
+all the values need one type:
+
+- **Values with a type** (signals, structs, enum members) must have the same one: a
+  `uint8_t` in one arm and a `uint16_t` in the other is a build error.
+- **A plain constant** takes the type of the other arms' values and has to fit in it.
+- **Only constants** (`k = 3 if c else 4`) make the smallest type that holds them all, here
+  `uint3_t`. Assigning a wider signal to `k` afterwards is a build error.
+
+Declaring the local before the statement (`result: int32_t` or `result: int32_t = x`, as
+above) sets its type yourself and lifts these rules. The build error says so. Native
+simulation runs the statements as Python, so it doesn't report them.
+
+A constant that every arm agrees on stays a compile-time value, usable as a loop bound or
+an index into a Python list. One that depends on the condition is a signal.
 
 #### `match` → `if`/`elif` chain
 
@@ -6265,7 +6272,7 @@ a feature discussion, or a reproducer.
 | Language | **Iterating a `set`/`frozenset` in a `for` loop** | Not supported | Its order can change from run to run; iterate `sorted(...)` of it. Other iterables are fine | — |
 | Language | **Bit index from a hardware signal (`x[i]`)** | Not supported | Bit positions must be compile-time constants. A hardware index currently crashes the elaborator with `ValueError: substring not found` instead of a clear error. Split the value into bits first, `bits: uint1_t[32] = uint_to_array_le(x, 1)`, then index `bits[i]` (see [Built-in bit helpers](#built-in-bit-helpers)) | [#362](https://github.com/JulianKemmerer/PipelineC/issues/362), [#323](https://github.com/JulianKemmerer/PipelineC/discussions/323) |
 | Language | **Other `match` patterns** | Build error | Native simulation executes Python patterns. Hardware accepts value patterns, `\|` alternatives, `_` and guards (see [Control flow](#match--ifelif-chain)). | — |
-| Language | **A local first assigned inside a runtime `if` or `match`** | Build error, or wrong hardware for constants | A name assigned in the arms of either statement, or introduced by an unannotated ternary, is unknown after it (`Unknown name`), even when every arm assigns it. When the arms assign constants, it silently holds the last arm's constant. Native simulation follows the condition. Declare the local before the statement (see [Control flow](#if--else--hardware-mux)) | [#411](https://github.com/JulianKemmerer/PipelineC/issues/411) |
+| Language | **A local first assigned inside a runtime `if` or `match`, with values of different types or a path that doesn't assign it** | Build error | Native simulation runs it. Declare the local before the statement (see [Control flow](#if--else--hardware-mux)) | — |
 | Language | **A `Reg`, a `Feedback` or a local's type name declared inside a compile-time `if` or an unrolled loop** | Wrong in native simulation | A register or feedback stops with `UnboundLocalError`. With `t = make_uint_t(W)` inside the `if`, or `for t in TYPES:`, a local `x: t = value` isn't truncated. The hardware is right. Declare registers and feedbacks, and bind type names, at the top of the function; their uses can stay inside | [#146](https://github.com/JulianKemmerer/PipelineC/issues/146) |
 | Language | **Casting to an `@enum` or an array type** | Not supported | Scalar int/uint and `char_t` casting, and compound (struct/`@interface`-half) casting via `@cast`/`register_cast`, are supported (see [Casting](#casting)). An array destination is rejected with a clear error. Any `state_t(...)` call inside a hardware function currently crashes with an internal `TypeError`; use the members (`state_t.RUN`) directly | [#362](https://github.com/JulianKemmerer/PipelineC/issues/362) |
 | Language | **Assigning or returning an array of a different length, or a plain integer, to an array or struct** | Invalid VHDL | A `uint2_t[4]` value assigned to a `uint2_t[16]` local, or returned from a function declared `-> uint2_t[16]`, is accepted. Native simulation passes the 4-element value through, and GHDL rejects the generated VHDL. Keep array lengths equal. A plain integer written to an array or struct (`x = 0`, `s.pair = 0`, `return 0`) is accepted too: the build stops while writing VHDL (`Cant support this assignment in vhdl?`), and native simulation raises a `TypeError` or `AttributeError`. For a zero, read a local declared without a value, which starts at zero | [#359](https://github.com/JulianKemmerer/PipelineC/issues/359) |

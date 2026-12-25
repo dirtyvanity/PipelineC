@@ -3582,7 +3582,7 @@ Added:
 - `hw_func_default_arg` (`elab`)
 - `hw_func_default_arg_error_test` (`elab_introspect`)
 - `ice40_wide_operator_ports_known_issue` (`known_issues`; `open_tools`; issue #446)
-- `if_branch_const_<form>_known_issue` (`known_issues`; forms `if` and `ternary`)
+- `if_branch_local_error_test` (`elab_introspect`)
 - `inferred_cmp_pin_known_issue` (`known_issues`; issue #445)
 - `interface_func_plain_loop_known_issue` (`known_issues`; issue #454)
 - `interface_func_twin_interface_known_issue` (`known_issues`; issue #455)
@@ -3698,6 +3698,8 @@ Fixed and promoted out of `known_issues`:
 - `global_wire_unshared_readback_known_issue` (its row says where)
 - `hex_negative_known_issue` (added after the snapshot), now `native_vs_vhdl_sim:sim_print_hex_signed_test_comb`
 - `hw_func_default_arg_known_issue` (its row says where)
+- `if_branch_const_<form>_known_issue` (two registrations, added after the snapshot; #411, forms `if` and `ternary`), now `native_vs_vhdl_sim:if_branch_const_test_comb`, which runs both and more forms in one build (their design was renamed to `inst/if_branch_const_test.py`)
+- `if_branch_local_known_issue` (added after the snapshot; #411), now `native_vs_vhdl_sim:if_branch_local_test_comb` (its design was renamed to `inst/if_branch_local_test.py`)
 - `indented_func_string_<form>_known_issue` (four registrations, added after the snapshot; #421, forms `if_block`, `factory`, `docstring` and `stateful_native`), now `elab:indented_func_string_<form>` and `native_sim:indented_func_string_stateful_native` (their design was renamed to `inst/indented_func_string_test.py`)
 - `interface_array_wire_known_issue` (added after the snapshot, a shared-bus spike's reproducer), now `native_vs_vhdl_sim:interface_array_wire_test_comb` (its design was renamed to `inst/interface_array_wire_test.py`)
 - `invert_comparison_known_issue` (added after the snapshot; #444), now `native_vs_vhdl_sim:invert_comparison_test_comb` (its design was renamed to `inst/invert_comparison_test.py`)

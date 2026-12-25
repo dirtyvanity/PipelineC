@@ -46,6 +46,17 @@ def get_tests() -> list:
             cmd=[INST_DIR / "bit_store_error_test.py"],
         )
     )
+    # A local assigned inside a runtime `if` and read after it: an
+    # ElaborationError naming it when a path leaves it unassigned or hardware
+    # can't hold every value; no mux for constants that agree or unread locals
+    # (issue #411).
+    tests.append(
+        Test(
+            name="if_branch_local_error_test",
+            category="elab_introspect",
+            cmd=[INST_DIR / "if_branch_local_error_test.py"],
+        )
+    )
     # An omitted @hw_func argument with no int/str default is an
     # ElaborationError naming it (issue #386), not a KeyError in trimming.
     tests.append(

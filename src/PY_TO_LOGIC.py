@@ -2183,6 +2183,97 @@ def _const_target_names(target):
     raise NotImplementedError(f"Unsupported assignment target: {ast.dump(target)}")
 
 
+class _BranchJoin:
+    """What a local holds after a runtime `if` that assigned it: one of two
+    values the condition selects, or no value where an arm doesn't assign it.
+    Kept in FuncElaborator.joins until the local is read, when _resolve_join
+    builds its mux or raises.
+    """
+
+    def __init__(self, name, node, cond_wire, loop_prefix, arms):
+        self.name = name  # the local's Python name
+        self.node = node  # the ast.If
+        self.cond_wire = cond_wire
+        self.loop_prefix = loop_prefix
+        # The (true, false) values, each one of
+        #   ("hw", c_type, env, aliases): hardware, with the entries of the
+        #       arm's env and alias chain that belong to the local
+        #   ("const", value): an elaboration-time value
+        #   ("join", _BranchJoin): not read since an earlier runtime `if`
+        self.arms = arms
+        # (ast.If, arm) of an arm that leaves the local unassigned, else None.
+        # A read is then an error, whatever the other arm holds.
+        self.unassigned = None
+        for arm, value in zip(("true", "false"), arms):
+            if value is None:
+                self.unassigned = (node, arm)
+            elif value[0] == "join" and self.unassigned is None:
+                self.unassigned = value[1].unassigned
+        if self.unassigned is not None:
+            self.arms = None  # never built: don't keep earlier joins alive
+        self.wires = {}  # c_type -> the wire _resolve_join built of that type
+
+    def in_order(self):
+        """This join and every one it selects from, each after those it uses.
+        Iterative: an unrolled loop can chain thousands."""
+        order = []
+        seen = set()
+        stack = [(self, False)]
+        while stack:
+            join, done = stack.pop()
+            if done:
+                order.append(join)
+            elif id(join) not in seen:
+                seen.add(id(join))
+                stack.append((join, True))
+                stack.extend((v[1], False) for v in join.arms if v[0] == "join")
+        return order
+
+
+def _same_constant(a, b):
+    """True if two elaboration-time values are interchangeable: equal, and of the
+    same types throughout (1, True and uint8_t(1) build different hardware)."""
+    if a is b:
+        return True
+    if type(a) is not type(b) or str(getattr(a, "_ctype", None)) != str(
+        getattr(b, "_ctype", None)
+    ):
+        return False
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(map(_same_constant, a, b))
+    if isinstance(a, dict):
+        return list(a) == list(b) and all(_same_constant(a[k], b[k]) for k in a)
+    try:
+        return bool(a == b)
+    except Exception:  # a value with no usable ==
+        return False
+
+
+def _int_ctype_range(c_type):
+    """(lowest, highest) value of an integer C type."""
+    signed, width = _ctype_info(c_type)
+    return (
+        (-(1 << (width - 1)), (1 << (width - 1)) - 1)
+        if signed
+        else (0, (1 << width) - 1)
+    )
+
+
+def _names_of_ctx(node, ctx):
+    """The ids of the Names in a statement or expression with context ctx,
+    cached on the node: an unrolled loop asks again in every iteration."""
+    attr = f"pypeline_{ctx.__name__.lower()}_names"
+    names = getattr(node, attr, None)
+    if names is None:
+        names = frozenset(
+            sub.id
+            for sub in ast.walk(node)
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ctx)
+        )
+        setattr(node, attr, names)
+    return names
+
+
 class FuncElaborator:
     def __init__(
         self,
@@ -2248,6 +2339,15 @@ class FuncElaborator:
         # const_env: elaboration-time Python values — name -> plain Python value
         # Untyped variables used as loop counters, index vars, etc. (never hardware wires)
         self.const_env = {}
+        # joins: python name -> _BranchJoin, for a local that a runtime `if`
+        # assigned and nothing has read since. A name is in at most one of
+        # joins and const_env, and its VHDL-safe name is then not in env.
+        self.joins = {}
+        # The reverse of _BranchJoin.wires, for every join
+        self._join_of_wire = {}
+        # VHDL-safe names of locals whose type _resolve_join worked out from
+        # plain constants only: a wider value can't be assigned to one later
+        self._const_typed_locals = set()
         # loop_instance_prefix: prepended to every submodule instance name so that
         # instances emitted inside unrolled loop iterations are uniquely named.
         # Nested loops accumulate: "FOR_i_0_FOR_j_2_" etc.
@@ -2439,14 +2539,15 @@ class FuncElaborator:
 
         Such a name must never be resolved out of module_globals/const_env: the
         hardware local shadows them, exactly as in _elab_name's env-first lookup
-        and in native sim (which just runs the body as Python).
+        and in native sim (which just runs the body as Python). Nor may a name
+        that a runtime `if` assigned (self.joins).
         """
         bound = self._names_bound_inside(node)
         return any(
             isinstance(sub, ast.Name)
             and isinstance(sub.ctx, ast.Load)
             and sub.id not in bound
-            and _sanitize_vhdl_name(sub.id) in self.env
+            and (_sanitize_vhdl_name(sub.id) in self.env or sub.id in self.joins)
             for sub in ast.walk(node)
         )
 
@@ -2812,8 +2913,7 @@ class FuncElaborator:
                 scan(ast.walk(stmt.test))
                 test = const(stmt.test)
                 if test is None:
-                    self._prescan_bound_statements(stmt.body, scan)
-                    self._prescan_bound_statements(stmt.orelse, scan)
+                    self._prescan_branches([stmt.body, stmt.orelse], scan)
                 else:
                     self._prescan_bound_statements(
                         stmt.body if test else stmt.orelse, scan
@@ -2830,10 +2930,14 @@ class FuncElaborator:
                     self._prescan_bound_statements(stmt.body, scan)
             elif isinstance(stmt, ast.Match):
                 scan(ast.walk(stmt.subject))
-                for case in self._prescan_match_cases(stmt, const):
+                cases = self._prescan_match_cases(stmt, const)
+                for case in cases:
                     if case.guard is not None:
                         scan(ast.walk(case.guard))
-                    self._prescan_bound_statements(case.body, scan)
+                if len(cases) == 1 and len(stmt.cases) > 1:
+                    self._prescan_bound_statements(cases[0].body, scan)
+                else:
+                    self._prescan_branches([case.body for case in cases] + [[]], scan)
             elif isinstance(stmt, (ast.With, ast.Try)):
                 for _field, value in ast.iter_fields(stmt):
                     if isinstance(value, ast.AST):
@@ -2882,6 +2986,25 @@ class FuncElaborator:
                         self.const_env[stmt.target.id] = op_fn(
                             self.const_env[stmt.target.id], rhs
                         )
+
+    def _prescan_branches(self, branches, scan):
+        """_prescan_bound_statements for each of the statement lists a run-time
+        condition picks from. As in _elab_if, a constant they don't agree on is
+        no elaboration-time value after them."""
+        before = self.const_env
+        after = []
+        for stmts in branches:
+            self.const_env = dict(before)
+            self._prescan_bound_statements(stmts, scan)
+            after.append(self.const_env)
+        self.const_env = {
+            name: value
+            for name, value in after[0].items()
+            if all(
+                name in other and _same_constant(value, other[name])
+                for other in after[1:]
+            )
+        }
 
     def _prescan_match_cases(self, stmt, const):
         """The cases of a match statement _elab_match can run, for
@@ -3037,6 +3160,8 @@ class FuncElaborator:
     # ── statements ───────────────────────────
 
     def _elab_stmt(self, stmt):
+        if isinstance(stmt, (ast.Return, ast.Expr)):
+            self._resolve_joins_read_by(stmt)
         if isinstance(stmt, ast.Assign):
             self._elab_assign(stmt)
         elif isinstance(stmt, ast.AnnAssign):
@@ -3484,6 +3609,9 @@ class FuncElaborator:
                 ast.fix_missing_locations(synthetic_if)
                 self._elab_if(synthetic_if)
             return
+        self._resolve_joins_read_by(stmt)
+        for name in _names_of_ctx(stmt, ast.Store):
+            self.joins.pop(name, None)  # assigned whole: the old value is gone
         # x = some_sim_input_fn() / x = some_sim_output_fn() -- the whole RHS is
         # a bare call to a sim-only function. Checked before every path below
         # that const-evaluates the RHS (unpacking, the local-Name fold): those
@@ -3735,6 +3863,8 @@ class FuncElaborator:
             )  # register in _vhdl_names_lower; base_var already sanitized by _parse_ref_toks
             ref_toks = (base_var,)
             self._declare_var(base_var, rhs_type, target)
+        elif len(ref_toks) == 1 and base_var in self._const_typed_locals:
+            self._check_fits_const_typed_local(target.id, base_var, rhs_type, stmt)
         elif base_var not in self.env:
             # e.g. `mod.w = x` where mod is unbound (its import's branch didn't run)
             raise ElaborationError(
@@ -3815,6 +3945,19 @@ class FuncElaborator:
             self._elab_assign(real_assign)
 
     def _elab_ann_assign(self, stmt):
+        for name in _names_of_ctx(stmt.annotation, ast.Load):
+            if name in self.joins:
+                raise ElaborationError(
+                    f"The type of local '{stmt.target.id}' in func "
+                    f"'{self.func_name}' ({self.src_file}:{stmt.lineno}) reads "
+                    f"'{name}', which the runtime `if` at {self.src_file}:"
+                    f"{self.joins[name].node.lineno} assigns. A type can't depend "
+                    f"on a run-time condition.",
+                    stmt.annotation,
+                )
+        if stmt.value is not None:
+            self._resolve_joins_read_by(stmt.value)
+        self.joins.pop(stmt.target.id, None)
         # `x: T = sim_fn()` -- an annotated target is always a local (Wire/Input/
         # Output annotations are rejected inside functions), never a wire.
         if isinstance(stmt.value, ast.Call):
@@ -4140,6 +4283,9 @@ class FuncElaborator:
         write -- or its implicit zero-init if none yet -- as the read side).
         """
         name = stmt.target.id if isinstance(stmt.target, ast.Name) else None
+        self._resolve_joins_read_by(stmt)
+        if name in self.joins:
+            self._resolve_join(name)
         # A name that has since become hardware (b = 0; b = x; b += 1) keeps its
         # now-stale const_env entry -- nothing removes it -- so check env first.
         if (
@@ -4188,6 +4334,7 @@ class FuncElaborator:
         """
         if stmt.orelse:
             raise NotImplementedError("for/else is not supported")
+        self._resolve_joins_read_by(stmt.iter)
         iter_val = self._try_eval_const(stmt.iter)
         if iter_val is None:
             raise ElaborationError(
@@ -4237,6 +4384,7 @@ class FuncElaborator:
         Used by _elab_for (the loop target, every iteration) and
         _elab_unpack_assign (a fully compile-time-constant unpack RHS)."""
         if isinstance(target, ast.Name):
+            self.joins.pop(target.id, None)
             self.const_env[target.id] = value
             return
         if isinstance(target, (ast.Tuple, ast.List)):
@@ -4281,6 +4429,7 @@ class FuncElaborator:
         iteration = 0
         outer_prefix = self.loop_instance_prefix
         while True:
+            self._resolve_joins_read_by(stmt.test)
             cond_val = self._try_eval_const(stmt.test)
             if cond_val is None:
                 raise ElaborationError(
@@ -4319,7 +4468,11 @@ class FuncElaborator:
           - For variable ref_toks (e.g. from a VAR_REF_ASSIGN inside the if), the
             coverage read enumerates all concrete positions and assembles them into
             mux_type via CONST_REF_RD assembly (_assemble_var_ref_coverage).
+          - A local that is not hardware before the `if` (new, or holding an
+            elaboration-time constant) gets no MUX here: what it holds afterwards
+            goes to _join_locals, which leaves the hardware to its first read.
         """
+        self._resolve_joins_read_by(stmt.test)
         # ── Compile-time constant: branch elimination ──
         cond_val = self._try_eval_const(stmt.test)
         if cond_val is not None:
@@ -4411,8 +4564,11 @@ class FuncElaborator:
         _add_wire(self.logic, false_ce_wire, LOGIC.BOOL_C_TYPE)
         _connect(self.logic, false_ce_mux_out, false_ce_wire)
 
-        # Snapshot pre-if state (env and alias chains only; wires/instances accumulate)
+        # Snapshot pre-if state (env, elaboration-time values and alias chains only;
+        # wires/instances accumulate)
         env_snap = dict(self.env)
+        const_env_snap = dict(self.const_env)
+        joins_snap = dict(self.joins)
         aliases_snap = {
             k: list(v) for k, v in self.logic.wire_aliases_over_time.items()
         }
@@ -4426,12 +4582,15 @@ class FuncElaborator:
                 self._elab_stmt(s)
         self.logic.clock_enable_wires.pop()
         env_true = dict(self.env)
+        values_true = (self.const_env, self.joins)
         aliases_true = {
             k: list(v) for k, v in self.logic.wire_aliases_over_time.items()
         }
 
         # ── Restore snapshot, then elaborate false branch ──
         self.env = dict(env_snap)
+        self.const_env = dict(const_env_snap)
+        self.joins = dict(joins_snap)
         self.logic.wire_aliases_over_time = {
             k: list(v) for k, v in aliases_snap.items()
         }
@@ -4443,12 +4602,15 @@ class FuncElaborator:
                 self._elab_stmt(s)
         self.logic.clock_enable_wires.pop()
         env_false = dict(self.env)
+        values_false = (self.const_env, self.joins)
         aliases_false = {
             k: list(v) for k, v in self.logic.wire_aliases_over_time.items()
         }
 
         # ── Restore snapshot again (MUX outputs will extend from here) ──
         self.env = dict(env_snap)
+        self.const_env = const_env_snap
+        self.joins = joins_snap
         self.logic.wire_aliases_over_time = {
             k: list(v) for k, v in aliases_snap.items()
         }
@@ -4540,6 +4702,297 @@ class FuncElaborator:
 
         if isinstance(stmt, ast.IfExp):
             return cond_wire, true_value, false_value
+        self._join_locals(
+            stmt,
+            cond_wire,
+            (env_true, *values_true, aliases_true),
+            (env_false, *values_false, aliases_false),
+        )
+
+    def _join_locals(self, stmt, cond_wire, true_state, false_state):
+        """After a runtime `if`, bind each local its arms assign that is not
+        hardware before it. self's state is the one before the `if`; the two
+        states are (env, const_env, joins, aliases) after each arm.
+
+        A constant both arms agree on stays an elaboration-time value. Anything
+        else becomes a _BranchJoin, whose hardware is built when the local is
+        read: many such locals never are (a loop variable, an index each arm
+        works out for itself), and need not be values hardware can hold or
+        select.
+        """
+        for name in sorted(_names_of_ctx(stmt, ast.Store)):
+            hw_name = _sanitize_vhdl_name(name)
+            if (
+                hw_name in self.env
+                or hw_name in self.logic.state_regs
+                or hw_name in self.logic.feedback_vars
+                or self._resolve_global_wire(name) is not None
+            ):
+                continue
+            arms = tuple(
+                self._local_value(name, hw_name, state)
+                for state in (true_state, false_state)
+            )
+            before = self.joins.pop(name, None)
+            self.const_env.pop(name, None)
+            if arms == (None, None):
+                continue
+            if None not in arms and arms[0][0] == arms[1][0]:
+                kind, value = arms[0][:2]
+                if kind == "const" and _same_constant(value, arms[1][1]):
+                    self.const_env[name] = value
+                    continue
+                if kind == "join" and value is before and arms[1][1] is before:
+                    self.joins[name] = before
+                    continue
+            self.joins[name] = _BranchJoin(
+                name, stmt, cond_wire, self.loop_instance_prefix, arms
+            )
+
+    def _local_value(self, name, hw_name, state):
+        """What a local holds in a state of _join_locals, as a _BranchJoin arm,
+        or None if nothing there assigned it."""
+        env, const_env, joins, aliases = state
+        if hw_name in env:
+            wire, c_type = env[hw_name]
+            if wire in self._join_of_wire:
+                # Read, but not assigned since. Its constants can still take the
+                # type of the other arm's value.
+                return "join", self._join_of_wire[wire]
+            below = (hw_name + ".", hw_name + "[")
+            return (
+                "hw",
+                c_type,
+                {k: v for k, v in env.items() if k == hw_name or k.startswith(below)},
+                {hw_name: list(aliases.get(hw_name, ()))},
+            )
+        if name in joins:
+            return "join", joins[name]
+        if name in const_env:
+            return "const", const_env[name]
+        return None
+
+    def _resolve_joins_read_by(self, node):
+        """Build the hardware of every local in self.joins that a statement or
+        expression reads. An arm of a ternary that a constant condition drops is
+        not read."""
+        if not self.joins or self.joins.keys().isdisjoint(
+            _names_of_ctx(node, ast.Load)
+        ):
+            return
+        if isinstance(node, ast.IfExp):
+            self._resolve_joins_read_by(node.test)
+            cond_val = self._try_eval_const(node.test)
+            for arm, dropped in ((node.body, False), (node.orelse, True)):
+                if cond_val is None or bool(cond_val) is not dropped:
+                    self._resolve_joins_read_by(arm)
+        elif isinstance(node, ast.Name):
+            self._resolve_join(node.id)
+        elif isinstance(
+            node,
+            (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Lambda),
+        ):
+            bound = self._names_bound_inside(node)
+            for name in sorted(_names_of_ctx(node, ast.Load) - bound):
+                if name in self.joins:
+                    self._resolve_join(name)
+        else:
+            for child in ast.iter_child_nodes(node):
+                self._resolve_joins_read_by(child)
+
+    def _join_error(self, join, what):
+        return ElaborationError(
+            f"'{join.name}' in func '{self.func_name}' {what}", join.node
+        )
+
+    def _resolve_join(self, name):
+        """Make a local in self.joins hardware: a mux per runtime `if` that chose
+        its value, all of one type, which the arms' hardware values must share.
+        Constants take that type if they fit. With constants only, the type is
+        the smallest that holds them all, as for a constant used directly."""
+        join = self.joins[name]
+        if join.unassigned is not None:
+            node, arm = join.unassigned
+            where = (
+                "when its condition is true"
+                if arm == "true"
+                else (
+                    "when its condition is false"
+                    if node.orelse
+                    else "and it has no `else`"
+                )
+            )
+            raise self._join_error(
+                join,
+                f"is read after the runtime `if` or `match` case at {self.src_file}:"
+                f"{node.lineno}, which does not assign it on every path "
+                f"({where}). Assign it on every path, or declare it "
+                f"before the `if`: '{name}: <type>'.",
+            )
+        order = join.in_order()
+        c_type, inferred = self._join_ctype(join, order)
+        for part in order:
+            if c_type not in part.wires:
+                self._emit_join_mux(part, c_type)
+        hw_name = self._hw_name(name)
+        wire = join.wires[c_type]
+        self.logic.variable_names.add(hw_name)
+        self.env[hw_name] = (wire, c_type)
+        self.logic.wire_aliases_over_time[hw_name] = [wire]
+        del self.joins[name]
+        if inferred:
+            self._const_typed_locals.add(hw_name)
+
+    def _join_ctype(self, join, order):
+        """(C type, whether only plain constants determine it) of a join's value;
+        order is join.in_order()."""
+        typed = {}  # C type -> the line of the first `if` with such an arm
+        plain = []  # ints and bools, which have no type of their own
+        for part in order:
+            for value in part.arms:
+                if value[0] == "hw":
+                    typed.setdefault(value[1], part.node.lineno)
+                elif value[0] == "const":
+                    c_type = self._constant_ctype(join, value[1])
+                    if c_type is None:
+                        plain.append(int(value[1]))
+                    else:
+                        typed.setdefault(c_type, part.node.lineno)
+        if len(typed) > 1:
+            in_source = sorted(typed.items(), key=lambda item: item[1])
+            (type_a, line_a), (type_b, line_b) = in_source[:2]
+            at = (
+                f"line {line_a}" if line_a == line_b else f"lines {line_a} and {line_b}"
+            )
+            raise self._join_error(
+                join,
+                f"is read after a runtime `if` or `match` that assigns it values of "
+                f"different types, {type_a} and {type_b} ({self.src_file}, {at}). "
+                f"Declare it before the `if` with the type it should have: "
+                f"'{join.name}: <type>'.",
+            )
+        if typed:
+            (c_type,) = typed
+            is_int = _ctype_is_int(c_type)
+            low, high = _int_ctype_range(c_type) if is_int else (0, -1)
+            for value in plain:
+                if not low <= value <= high:
+                    raise self._join_error(
+                        join,
+                        f"is read after a runtime `if` or `match` that assigns it a "
+                        f"{c_type} or the constant {value} ({self.src_file}:"
+                        f"{join.node.lineno}), which a {c_type} can't hold. Declare "
+                        f"it before the `if` with a type that holds both: "
+                        f"'{join.name}: <type>'.",
+                    )
+            return c_type, False
+        if min(plain) >= 0:
+            return _infer_const_ctype(max(plain)), True
+        width = max(_ctype_info(_infer_const_ctype(v))[1] + (v >= 0) for v in plain)
+        return _int_ctype(True, width), True
+
+    def _constant_ctype(self, join, value):
+        """C type of an elaboration-time value a runtime `if` selects, or None for
+        a plain int or bool. Raises for a value hardware can't hold."""
+        cls = type(value)
+        if getattr(cls, "_pypeline_is_enum", False):
+            _register_enum(cls, self.parser_state)
+            return cls._pypeline_ctype_name
+        c_type = getattr(value, "_ctype", None)
+        if c_type is None and hasattr(cls, "_pypeline_ctype_name"):
+            _register_struct_recursive(cls, self.parser_state)
+            c_type = cls
+        if c_type is not None:
+            return _inner_ctype_to_str(c_type, self.parser_state)
+        if isinstance(value, (int, bool)):
+            return None
+        raise self._join_error(
+            join,
+            f"is read after a runtime `if` or `match` that assigns it different "
+            f"elaboration-time values ({self.src_file}:{join.node.lineno}). One is "
+            f"a Python {cls.__name__}, which hardware can't select by a run-time "
+            f"condition.",
+        )
+
+    def _emit_join_mux(self, join, c_type):
+        """Build the wire that holds a join's value as c_type, into join.wires."""
+        hw_name = _sanitize_vhdl_name(join.name)
+        outer_prefix = self.loop_instance_prefix
+        arm_wires = []
+        try:
+            for tag, value in zip(("true", "false"), join.arms):
+                # The prefix keeps the names of what an arm needs apart
+                self.loop_instance_prefix = f"{join.loop_prefix}{hw_name}_if_{tag}_"
+                arm_wires.append(self._join_arm_wire(join, value, c_type, hw_name))
+            self.loop_instance_prefix = join.loop_prefix
+            type_tag = _strip_array_brackets(c_type)
+            mux_func = f"{LOGIC.MUX_LOGIC_NAME}_{type_tag}"
+            mux_inst = self._inst(f"{mux_func}_if_{hw_name}", join.node)
+            mux_output = _port_wire(mux_inst, LOGIC.RETURN_WIRE_NAME)
+            _add_submodule_instance(
+                self.logic,
+                mux_inst,
+                mux_func,
+                [
+                    ("cond", join.cond_wire, LOGIC.BOOL_C_TYPE),
+                    ("iftrue", arm_wires[0], c_type),
+                    ("iffalse", arm_wires[1], c_type),
+                ],
+                mux_output,
+                c_type,
+                join.node,
+                self.src_file,
+            )
+            # The type tag: constants alone can need a wider type at a later read
+            alias = _alias(
+                f"{join.loop_prefix}{hw_name}_if_mux_{type_tag}",
+                self.src_file,
+                join.node,
+            )
+        finally:
+            self.loop_instance_prefix = outer_prefix
+        _add_wire(self.logic, alias, c_type)
+        _connect(self.logic, mux_output, alias)
+        self.logic.alias_to_orig_var_name[alias] = hw_name
+        self.logic.alias_to_driven_ref_toks[alias] = (hw_name,)
+        join.wires[c_type] = alias
+        self._join_of_wire[alias] = join
+
+    def _join_arm_wire(self, join, value, c_type, hw_name):
+        """The wire of one arm of a join, as c_type."""
+        if value[0] == "join":
+            return value[1].wires[c_type]
+        saved = self.env, self.logic.wire_aliases_over_time
+        if value[0] == "hw":
+            self.env, self.logic.wire_aliases_over_time = value[2], value[3]
+        else:
+            self.env, self.logic.wire_aliases_over_time = {}, {}
+        try:
+            if value[0] == "const":
+                self._declare_var(hw_name, c_type, join.node)
+                if getattr(type(value[1]), "_pypeline_is_enum", False):
+                    return self._enum_const_wire(c_type, value[1].name, join.node)[0]
+                self._elab_compound_init_from_pyval(hw_name, value[1], join.node)
+            return self._read_ref((hw_name,), c_type, join.node)[0]
+        finally:
+            self.env, self.logic.wire_aliases_over_time = saved
+
+    def _check_fits_const_typed_local(self, name, hw_name, rhs_type, stmt):
+        """Reject a value a local can't hold when nothing the user wrote gives its
+        type: it came from the constants a runtime `if` assigned."""
+        c_type = self.env[hw_name][1]
+        if _ctype_is_int(rhs_type) and _ctype_is_int(c_type):
+            low, high = _int_ctype_range(c_type)
+            rhs_low, rhs_high = _int_ctype_range(rhs_type)
+            if low <= rhs_low and rhs_high <= high:
+                return
+        raise ElaborationError(
+            f"'{name}' in func '{self.func_name}' ({self.src_file}:{stmt.lineno}) is "
+            f"assigned a {rhs_type}, but it is a {c_type}: the type that holds the "
+            f"constants a runtime `if` or `match` assigned it. Declare it before the "
+            f"`if` with the type it should have: '{name}: <type>'.",
+            stmt,
+        )
 
     def _elab_match(self, stmt):
         """Evaluate the subject once, then elaborate the first matching case."""
@@ -4551,6 +5004,9 @@ class FuncElaborator:
             )
             return ast.copy_location(ast.Name(id=name, ctx=ast.Load()), node)
 
+        self._resolve_joins_read_by(stmt.subject)
+        for case in stmt.cases:
+            self._resolve_joins_read_by(case.pattern)
         subject = reference(stmt.subject)
         const = self._try_eval_const(stmt.subject)
         ctype = None
