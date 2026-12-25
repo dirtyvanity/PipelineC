@@ -55,6 +55,9 @@ COMB_TEST_FILES = [
     # The same with a constant in each arm: the hardware holds the constant of
     # the arm taken, not the last arm's (#411).
     ("if_branch_const_test.py", INST_DIR, []),
+    # A write to part of such a local (a field, an element, some bits) in a
+    # later runtime `if` takes effect only on its path (#411).
+    ("if_branch_partial_write_test.py", INST_DIR, []),
     # == and != between an unsigned integer and an enum: the generated
     # comparison compiles in GHDL and agrees with native simulation.
     ("enum_int_compare_test.py", INST_DIR, []),

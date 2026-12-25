@@ -63,6 +63,7 @@ def check_error(name, body, *parts):
     except py.ElaborationError as e:
         for part in parts:
             assert part in str(e), (name, part, str(e))
+        assert "<ast." not in str(e), (name, str(e))
     else:
         raise AssertionError(f"{name} elaborated")
 
@@ -136,6 +137,20 @@ def test_not_assigned_on_every_path():
         """,
         "'value' in func 'top' is read after",
         "does not assign it on every path",
+    )
+    # A write to part of it needs a value to write into
+    check_error(
+        "partial_write",
+        """
+        if c:
+            value = one_t(a)
+        if d:
+            value.x = 3
+        return a
+        """,
+        "'value' in func 'top' is read after",
+        f"partial_write.py:{FIRST_LINE}",
+        "and it has no `else`",
     )
 
 
@@ -261,6 +276,20 @@ def test_later_value_wider_than_the_constants():
         "is assigned a uint16_t, but it is a uint3_t",
         "'value: <type>'",
     )
+    # A write to part of it, in one arm, doesn't say so either
+    check_error(
+        "wider_after_partial_write",
+        """
+        value = 3 if c else 4
+        if d:
+            value[0] = c
+        total: uint16_t = value
+        value = w
+        return total + value
+        """,
+        "'value' in func 'top'",
+        "is assigned a uint16_t, but it is a uint3_t",
+    )
 
 
 def test_agreed_constant_builds_no_mux():
@@ -309,6 +338,18 @@ def test_unread_local_builds_no_mux():
     assert muxes(
         "replaced", unread.replace("return out", "step = 7\n        return out + step")
     ) == (muxes("declared_again", declared))
+
+
+def test_read_in_one_arm_builds_one_mux():
+    # The arm changes nothing, so the later read uses the same mux
+    body = """
+        value = a if c else 5
+        out: uint16_t = 0
+        if d:
+            out = value
+        return out + value
+    """
+    assert sorted(muxes("read_in_arm", body)) == ["MUX_uint16_t", "MUX_uint8_t"]
 
 
 def test_constant_condition_is_no_choice():

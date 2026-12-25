@@ -3583,6 +3583,7 @@ Added:
 - `hw_func_default_arg_error_test` (`elab_introspect`)
 - `ice40_wide_operator_ports_known_issue` (`known_issues`; `open_tools`; issue #446)
 - `if_branch_local_error_test` (`elab_introspect`)
+- `if_branch_partial_write_test_comb` (`native_vs_vhdl_sim`)
 - `inferred_cmp_pin_known_issue` (`known_issues`; issue #445)
 - `interface_func_plain_loop_known_issue` (`known_issues`; issue #454)
 - `interface_func_twin_interface_known_issue` (`known_issues`; issue #455)

@@ -1617,7 +1617,8 @@ covered:
   `sim_loop_reg_state_test`), casts, widths and types (`call_arg_width_test`,
   `nested_truncate_test`, `struct_ctor_positional_test`, `cast_interface_test`,
   `char_array_test`, `enum_test`, `enum_int_compare_test`, `match_test`, `bit_math_test`,
-  `bit_store_test`, `if_branch_local_test`, `if_branch_const_test`), the `sim_*` APIs
+  `bit_store_test`, `if_branch_local_test`, `if_branch_const_test`,
+  `if_branch_partial_write_test`), the `sim_*` APIs
   (`sim_input_test`, `sim_input_sim_statements_test`, `sim_output_direct_wire_test`,
   `sim_only_main_test`, `sim_print_test`,
   `sim_assert_finish_test`,
@@ -1692,6 +1693,7 @@ time ([design](PY_TO_LOGIC_DESIGN.md#names-first-assigned-inside-an-if)):
 |---|---|---|
 | `if_branch_local_test_comb` | `native_vs_vhdl_sim` | Hardware values: if/else, ternary, elif, nested, match, annotated arms, tuple swaps, an unrolled loop and a value kept across two `if`s, with integers, structs, arrays and enums, in native simulation and GHDL. |
 | `if_branch_const_test_comb` | `native_vs_vhdl_sim` | A constant in each arm: the hardware holds the constant of the arm taken, also as an index and in arithmetic. A constant the arms agree on still indexes a Python list. |
+| `if_branch_partial_write_test_comb` | `native_vs_vhdl_sim` | A write to part of such a local in a later `if`, nested `if`, `match` or unrolled loop: fields, elements, variable indices, struct arrays, bits and slices, against a local declared before the `if`. |
 | `if_branch_local_error_test` | `elab_introspect` | The errors: a path that doesn't assign the local, different types, a constant that doesn't fit, a string or a type, a later value too wide for constants. Agreed constants and unread locals build no mux. |
 
 ## Augmented assignment coverage

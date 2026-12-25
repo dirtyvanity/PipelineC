@@ -1129,7 +1129,10 @@ The MUX uses the values the arms had at the `if`, which the join keeps (`env` an
 entries of that local), so a wire read later is not affected by assignments in between.
 A read inside a later arm resolves the join for that arm only. `_join_of_wire` maps the
 wire back to its join, so that a constant can still take the type of the other arm's
-value after the `if`. `_prescan_branches` applies the same rule to constants in the
+value after the `if`. A write to part of the local (`v.x = a`, `v[i] = a`) resolves the
+join too, since the rest of the value stays. Its target only loads the name, so
+`_join_locals` looks at every join the `if` loads, and `_local_value` compares the alias
+chain with the join's wire to tell such a write from a read. `_prescan_branches` applies the same rule to constants in the
 pre-scan for written global wires.
 
 A name declared before the `if` (`value: uint8_t`) is muxed by step 14.
@@ -4189,9 +4192,8 @@ x = body if test else orelse
 This reuses the full `_elab_if` MUX machinery, including clock-enable propagation and
 temporal sorting of covering wires. If the condition evaluates to a compile-time constant
 via `_try_eval_const`, the unused branch is eliminated entirely. An unannotated `x` that
-does not exist yet is therefore first assigned inside the `if`, which `_elab_if` does not
-carry past the join ([below](#names-first-assigned-inside-an-if)). The annotated form
-above works.
+does not exist yet is therefore first assigned inside the `if`, and becomes a mux of the
+two values when it is read ([below](#names-first-assigned-inside-an-if)).
 
 `uint4_t(0)` above is a cast (see Casting, below) — a ctype class is callable, so before
 cast recognition existed this exact shape would have reached `_elaborate_live_func`
