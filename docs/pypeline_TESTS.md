@@ -412,10 +412,12 @@ Two reads worth taking from the plot:
 
 | Test | Category | What it covers |
 |---|---|---|
-| `openxc7_unit_test` | `unit` | Open Tools endpoint cells, pins, ordered steps, clock aliases, crossings, final report publication and provenance |
+| `openxc7_unit_test` | `unit` | Open Tools endpoint cells, pins, ordered steps, clock aliases, crossings, final report publication and provenance, and the register names and arrivals added to nextpnr's log |
 | `quartus_timing_unit_test` | `unit` | Raw and normalized nodes, malformed records, worst same-clock selection in either order, separate crossing diagnostics, and one clock-group command per line in `clocks.sdc` |
 | `sweep_evidence_test` | `unit` | Concrete lock replay, cache identity, warnings, endpoint deduplication, MCP seeding, incomplete logs, complete, partial, legacy and failed-optional-query timing records, and the `--timing_console misses` text |
 | `timing_attribution_unit_test` | `unit` | Source and hierarchy aliases, state/output endpoints, concrete AUTO_PIPELINE boundaries, recursive interval graphs, barriers, reconvergent arrivals, verified cut surfaces, paths entering by a measured MUX's select, a register update through another MUX, opaque HDL at a path's ends but not between them, held-only and unrelated-state MUX rejection, unconnected-wrapper rejection, unpriced routes and scoped region advice |
+| `timing_feedback_test` | `elab_introspect` | What a report tells the designer, from made-up tool reports of one small design: every tool's name for a register gives the declared one, late paths grouped by register, what changed since the last build, multiplexers around a new register, logic that could run earlier, what stopped the cut advice, LUTs that Vivado moved, and `--fmax` changing only the tool's goal |
+| `timing_feedback_build_test` | `synth_open_tools` | The same feedback from three real iCE40 `--comb` builds: an edit whose new register doesn't cut the worst path, then `--fmax` with `--timing_compare` on the same VHDL; and the errors of both options |
 
 `sweep_evidence_test.py` exercises concrete lock replay across model refresh,
 input-content cache identity, capacity warnings, endpoint-bank deduplication,
@@ -1478,7 +1480,8 @@ The global FIFO tests above also cover the generic instance code on its FIFO kin
 | `local_one_type_{fresh_struct,wider_value}_known_issue` | `known_issues` (needs GHDL) | Native simulation against GHDL, asserting the intended value: a struct declared again in an unrolled loop keeps the previous iteration's field in hardware; an unannotated local bound to a wider value keeps it in native simulation ([#425](issues_inventory.md#issue-425)) |
 | `local_one_type_errors_known_issue` | `known_issues` | In process: binding another struct type, or declaring a scalar or struct again with another type, gives no error naming the local and both types |
 | `compound_target_type_known_issue` | `known_issues` | In process: an array of another length, or a plain integer, written to an array or struct target (a local, an initializer, an element, a field, a `Reg`, a return value) gives no error naming the target and its type ([#359](issues_inventory.md#issue-359)) |
-| `native_untyped_array_store_known_issue`, `native_untyped_struct_store_known_issue`, `native_untyped_struct_named_store_known_issue` | `known_issues` (needs GHDL) | Native simulation against GHDL, asserting the hardware's values: a store through a local bound without an annotation changes the original array, and a field store by attribute or by name raises ([#438](issues_inventory.md#issue-438)) |
+| `untyped_compound_store_test` | `native_sim`, `native_vs_vhdl_sim` (`_comb`) | Field, element, nested and `op=` stores through struct and array locals bound without an annotation (from a local, an element, a call or an unpacking), and through arrays that arrive by a later assignment, a `Reg`, an argument or a return, change only that local, at the width of the field or element (issue [#438](https://github.com/JulianKemmerer/PipelineC/issues/438)) |
+| `untyped_compound_store_forms_test` | `native_sim` | In process: row and element stores through an untyped local give a typed local's value or error, a slice store into a struct or array and a misspelled field raise, and a plain Python list or tuple keeps Python's semantics ([#438](https://github.com/JulianKemmerer/PipelineC/issues/438)) |
 | `invert_comparison_test` | `native_vs_vhdl_sim` (`_comb`) | `~` of an unannotated local bound to `==`, and of `==` (either operand order), `!=` and `<` directly, is a one-bit NOT, 1 or 0, in native simulation and GHDL, in a print, an `\|` and an `if` ([#444](issues_inventory.md#issue-444)) |
 | `invert_enum_struct_array_comparison_known_issue` | `known_issues` (needs GHDL) | Native simulation against GHDL: `~` of `==` with an `@enum` member on the left, or between two structs or two arrays, is Python's integer NOT in native simulation (`-1` or `-2`, true in an `if`), where the hardware's one-bit NOT gives 1 or 0 ([#444](issues_inventory.md#issue-444)) |
 | `loop_iter_naming_test` | `elab_introspect` | Loop-bound function calls, shadowing, non-callable errors and inline constructor names by iteration, alongside loop unrolling and naming |
@@ -1619,8 +1622,9 @@ covered:
   `sim_loop_reg_state_test`), casts, widths and types (`call_arg_width_test`,
   `nested_truncate_test`, `struct_ctor_positional_test`, `cast_interface_test`,
   `char_array_test`, `enum_test`, `enum_int_compare_test`, `match_test`, `bit_math_test`,
-  `bit_store_test`, `if_branch_local_test`, `if_branch_const_test`,
-  `if_branch_partial_write_test`), the `sim_*` APIs
+  `bit_store_test`, `untyped_compound_store_test`, `untyped_compound_store_forms_test`,
+  `if_branch_local_test`, `if_branch_const_test`, `if_branch_partial_write_test`), the
+  `sim_*` APIs
   (`sim_input_test`, `sim_input_sim_statements_test`, `sim_output_direct_wire_test`,
   `sim_only_main_test`, `sim_print_test`,
   `sim_assert_finish_test`,
