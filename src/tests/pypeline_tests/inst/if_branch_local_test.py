@@ -12,6 +12,8 @@ functions that choose a value in each form:
 - an elif chain, an `if` inside an arm, a match, and an `if` that keeps the
   value an earlier one chose;
 - a hardware value in one arm and a constant in the other;
+- a constant, plain or with a type, that one arm of a later `if` replaces with a
+  hardware value;
 - values of several types: a signed and a one-bit integer, a struct (built from
   hardware and from constants), arrays of each, and an enum;
 - a tuple swap, a hardware loop index, an unrolled loop that keeps the last hit,
@@ -230,6 +232,28 @@ def choose_augmented(sel: uint1_t, a: uint8_t, b: uint8_t) -> uint8_t:
     return value ^ next_value
 
 
+@hw_func
+def replace_const(sel: uint1_t, a: uint8_t) -> uint8_t:
+    # Before the fix `value` stayed 0 in hardware, without an error
+    value = 0
+    if sel:
+        value = a + 7
+    return value
+
+
+@hw_func
+def replace_typed_const(sel: uint2_t, a: uint8_t) -> uint8_t:
+    value = uint8_t(0)
+    if sel == 3:
+        value = triple(a)
+    return value
+
+
+@hw_func
+def triple(a: uint8_t) -> uint8_t:
+    return a * 3
+
+
 @sim_output
 def log_choice(what, value):
     pass
@@ -313,6 +337,13 @@ def top():
         if count[i]:
             hit_want = a + i
 
+    replaced_want: uint8_t = 0
+    if c0:
+        replaced_want = a + 7
+    typed_want: uint8_t = 0
+    if low == 3:
+        typed_want = a * 3
+
     by_if = choose_if(c0, a, b)
     by_ternary = choose_ternary(c0, a, b)
     by_annotated = choose_annotated(c0, a, b)
@@ -331,6 +362,8 @@ def top():
     hit = last_hit(bits, values, 250)
     augmented = choose_augmented(c0, a, b)
     logged = choose_logged(c0, a, b)
+    replaced = replace_const(c0, a)
+    typed = replace_typed_const(low, a)
     state_ok: uint1_t = state == enum_want
 
     sim_print(
@@ -339,7 +372,8 @@ def top():
         f"signed={signed} bit={bit} pair={pair.x},{pair.y[0]},{pair.y[1]} "
         f"const_pair={const_pair.x},{const_pair.y[0]},{const_pair.y[1]} "
         f"element={element} pair_x={pair_x} state_ok={state_ok} swapped={swapped} "
-        f"hit={hit} augmented={augmented} logged={logged}",
+        f"hit={hit} augmented={augmented} logged={logged} "
+        f"replaced={replaced} typed={typed}",
         debug=True,
     )
     sim_assert(by_if == first, "if/else")
@@ -361,6 +395,8 @@ def top():
     sim_assert(hit == hit_want, "unrolled loop")
     sim_assert(augmented == augmented_want, "augmented assignment")
     sim_assert(logged == first, "passed to a simulation-only call")
+    sim_assert(replaced == replaced_want, "constant replaced in one arm")
+    sim_assert(typed == typed_want, "typed constant replaced in one arm")
     if count == 15:
         sim_finish()
     count += 1

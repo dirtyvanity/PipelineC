@@ -216,6 +216,19 @@ def test_different_types():
         "'value' in func 'top'",
         "different types, uint8_t and uint16_t",
     )
+    # A constant with a type is a value of that type: a + 7 is a uint9_t
+    check_error(
+        "typed_constant",
+        """
+        value = uint8_t(0)
+        if c:
+            value = a + 7
+        return value
+        """,
+        "'value' in func 'top'",
+        "different types, uint9_t and uint8_t",
+        "'value: <type>'",
+    )
     check_error(
         "structs",
         """
