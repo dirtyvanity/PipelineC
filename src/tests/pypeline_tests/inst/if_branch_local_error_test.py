@@ -12,6 +12,7 @@ Registered in elab_introspect: the designs are written to a temp dir and parsed
 in process with PY_TO_LOGIC.PARSE_FILE, with no synthesis.
 """
 
+import ast
 import os
 import sys
 import tempfile
@@ -31,12 +32,17 @@ from typing import NamedTuple
 from pypeline import (
     MAIN,
     Input,
+    bit_dup,
+    concat,
     hw_func,
     make_uint_t,
+    register_operator,
+    rotl,
     sim_input,
     sim_output,
     struct,
     uint1_t,
+    uint4_t,
     uint8_t,
     uint16_t,
 )
@@ -76,6 +82,15 @@ class one_t(NamedTuple):
 @struct
 class two_t(NamedTuple):
     x: uint8_t
+
+
+@hw_func
+def flip(x: uint4_t, y: uint4_t) -> uint8_t:
+    return x ^ y
+
+
+register_operator("PLUS", uint4_t, uint4_t, flip)
+register_operator("LT", uint4_t, uint4_t, flip)
 
 
 @MAIN
@@ -306,7 +321,8 @@ def test_value_hardware_cannot_select():
         index = 1 if c else 2
         return TABLE[index]
         """,
-        "'TABLE' in func 'top'",
+        "'TABLE[index]' in func 'top'",
+        "chooses the value of 'index'",
     )
 
 
@@ -324,46 +340,103 @@ def test_later_value_wider_than_the_constants():
         "is assigned a uint16_t, but it is a uint3_t",
         "'value: <type>'",
     )
-    # A write to part of it, in one arm, doesn't say so either
+    # A write to one of its bits asks for a type too
     check_error(
-        "wider_after_partial_write",
+        "partial_write",
         """
         value = 3 if c else 4
         if d:
             value[0] = c
-        total: uint16_t = value
-        value = w
-        return total + value
+        return value
         """,
-        "'value' in func 'top'",
-        "is assigned a uint16_t, but it is a uint3_t",
+        "The value of 'value[0]' in func 'top'",
+        "can depend on the type of 'value'",
+    )
+    check_error(
+        "bit_store",
+        """
+        value = 3 if c else 4
+        out: uint16_t = w
+        out[2:0] = value
+        return out
+        """,
+        "The value of 'out[2:0] = value' in func 'top'",
+        "can depend on the type of 'value'",
     )
 
 
-def test_result_that_depends_on_the_type():
-    # Nothing says how wide `k` is, and native simulation would hold a Python int
-    for name, setup, expr in (
-        ("invert", "k = 0\nif c:\n    k = 3", "~k"),
-        ("invert_copy", "k = 0\nif c:\n    k = 3\nj = k", "~(j + 1)"),
-        ("unsigned_minus", "k = 0\nif c:\n    k = 300", "a - k"),
-        ("bool_minus", "k = False\nif c:\n    k = True", "k - a"),
-        ("shift_typed_or_constant", "k = 0\nif c:\n    k = a", "k << 4"),
-        ("shift_sum", "k = 0\nif c:\n    k = 300", "a + k << 4"),
-    ):
-        used = "j" if "j" in expr else "k"
+def test_operand_whose_type_nobody_wrote():
+    # Native simulation holds a Python int for `k`, or a value of whichever type the arm
+    # that ran gave it. What isn't known to give the same number for all of them is an
+    # error. This tries every operator that the elaborator has, on both sides.
+    chosen = """
+        k = 0
+        j = 5
+        if c:
+            k = 300
+        if d:
+            j = 2
+        out: uint16_t = """
+    exact = (ast.Add, ast.BitAnd, ast.BitOr, ast.BitXor)
+    refused = ["~k", "-k", "~(k + a)", "(k + 1) << 2", "(k & a) - 1", "(k == 2) * a"]
+    refused += ["-(k > 2)", "(k if d else w[8:0]) >> 1", "k[0]", "k[1:0]", "(a, k)"]
+    refused += ["(k, a)", "bit_dup(k, 2)", "rotl(k, 1)", "concat(a, k)"]
+    for op in py.BIN_OP_MAP:
+        for left, right in ("ka", "ak", "k2", "2k", "kj", "kk"):
+            if issubclass(op, ast.cmpop):
+                node = ast.parse(f"{left} == {right}", mode="eval")
+                node.body.ops = [op()]
+            else:
+                node = ast.parse(f"{left} + {right}", mode="eval")
+                node.body.op = op()
+            expr = ast.unparse(node)
+            # `|` and `^` take the type of what is on their left
+            wider_right = op in (ast.BitOr, ast.BitXor) and left + right == "ka"
+            if issubclass(op, ast.cmpop) or (op in exact and not wider_right):
+                parse("exact", f"{chosen}{expr}\n        return out")
+            else:
+                refused.append(expr)
+    assert len(refused) == 15 + 6 * 6 + 2, refused
+    for expr in refused:
         check_error(
-            name,
-            f"{setup}\nout: uint16_t = {expr}\nreturn out",
-            f"The value of '{expr}' in func 'top'",
-            f"{name}.py:{FIRST_LINE + setup.count(chr(10)) + 1}",
-            f"depends on the type of '{used}'",
-            f"'{used}: <type>'",
+            "refused",
+            f"{chosen}{expr}\n        return out",
+            "in func 'top'",
+            f"refused.py:{FIRST_LINE + 6}",
+            "can depend on the type of '",
+            "'k: <type>'",
         )
-        # With the type declared, it builds
+
+
+def test_constant_that_a_condition_chooses():
+    chosen = "k = 0\nif c:\n    k = 3\nout: uint16_t = "
+    for expr, role in (
+        ("a[k]", "a bit position"),
+        ("a[k:0]", "a bit position"),
+        ("TABLE[k]", "an index into a Python value"),
+        ("rotl(a, k)", "'n'"),
+    ):
+        check_error(
+            "constant",
+            f"{chosen}{expr}\nreturn out",
+            f"{role} must be a compile-time constant",
+            "chooses the value of 'k'",
+        )
+
+
+def test_operator_that_the_design_registers():
+    # The operands' types choose the function, so nobody chose it
+    for expr in ("k + 9", "k < y"):
+        check_error(
+            "registered",
+            f"y: uint4_t = a\nk = 0\nif c:\n    k = 9\nout: uint16_t = {expr}\nreturn out",
+            f"The value of '{expr}' in func 'top'",
+            "can depend on the type of 'k'",
+        )
         parse(
-            f"{name}_declared",
-            setup.replace("k = ", "k: uint16_t = ", 1).replace("j = ", "j: uint16_t = ")
-            + f"\nout: uint16_t = {expr}\nreturn out",
+            "registered",
+            f"y: uint4_t = a\nk: uint4_t = 0\nif c:\n    k = 9\nout: uint16_t = {expr}\n"
+            "return out",
         )
 
 

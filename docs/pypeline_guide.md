@@ -743,10 +743,12 @@ all the values need one type:
 - **Only constants** (`k = 3 if c else 4`) make the smallest type that holds them all, here
   `uint3_t`. Assigning a wider value to `k` afterwards is a build error.
 
-When a constant is among the values, nothing you wrote gives the local a width. Operations
-on such constants alone are exact, as in Python: `k << 4` and `k - 7` lose no bits. Where
-the result would depend on the width, as in `~k`, the build stops and asks you to declare
-the local.
+When a constant is among the values, nothing you wrote gives the local a width. You can
+assign it, return it, pass it to a function, cast it, test or compare it, add to it, index
+an array with it, and use it in `a & k`, `a | k` and `a ^ k`. These have the same result
+whatever its width. Anything else can depend on the width (`k - 1`, `k << 2`, `a >> k`,
+`~k`, `k[0]`, `k | 8`, printing it), so the build stops and asks you to declare the local.
+That goes for what you compute from it too, as in `(k + 1) << 2`.
 
 Declaring the local before the statement (`result: int32_t` or `result: int32_t = x`, as
 above) sets its type yourself and lifts these rules. The build error says so. Native

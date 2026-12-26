@@ -2184,17 +2184,21 @@ def _const_target_names(target):
     raise NotImplementedError(f"Unsupported assignment target: {ast.dump(target)}")
 
 
-# What native simulation may hold for an integer that the hardware gives a type no one
-# wrote, because a runtime `if` assigned a local plain constants: a value of the
-# hardware's type, a Python int, a Python bool, or a value whose type depends on which
-# constant it was. The number is the same in all of them, so only an operation whose
-# result depends on the type needs to know (FuncElaborator._untyped_operands). A set of
-# them is the "kind" of a value; _TYPED is that of every other one.
-_TYPED = frozenset({"typed"})
-_PLAIN_INT = frozenset({"int"})
-_PLAIN_BOOL = frozenset({"bool"})
-_VARYING_TYPE = frozenset({"varying"})
-_PLAIN = _PLAIN_INT | _PLAIN_BOOL
+# An integer local that a runtime `if` first assigned plain constants has a type nobody
+# wrote: the hardware's is the smallest that holds them, while native simulation holds a
+# plain Python int, or a value of whichever type the arm that ran gave it. The number is
+# the same in all of them. FuncElaborator lets such a local, and what is computed from
+# it, be used only where the number is all that counts (see _elab_expr), and keeps what
+# native simulation may hold for it as a set of these:
+_TYPED = frozenset({"typed"})  # a value of the hardware's type
+_PLAIN = frozenset({"plain"})  # a Python int or bool
+_OTHER_TYPE = frozenset({"other"})  # a value of a type that isn't the hardware's
+
+
+def _is_library_operator(impl):
+    """True if impl, registered for an operator, is one of pypeline's own, which give
+    the number that Python's operator does for any integer types."""
+    return getattr(impl, "__module__", "").startswith("operators.")
 
 
 class _BranchJoin:
@@ -2212,7 +2216,7 @@ class _BranchJoin:
         # The (true, false) values, each one of
         #   ("hw", c_type, env, aliases, untyped): hardware, with the entries
         #       of the arm's env and alias chain that belong to the local, and
-        #       the local's kind in the arm (see _TYPED)
+        #       what native simulation holds for it there (see _TYPED)
         #   ("const", value): an elaboration-time value
         #   ("join", _BranchJoin): not read since an earlier runtime `if`
         self.arms = arms
@@ -2247,15 +2251,6 @@ class _BranchJoin:
         return order
 
 
-def _plain_kind(value):
-    return _PLAIN_BOOL if isinstance(value, bool) else _PLAIN_INT
-
-
-def _kind_as_int(kind):
-    """The kind after a shift or a negation, which make an int of a bool."""
-    return kind - _PLAIN_BOOL | _PLAIN_INT if kind & _PLAIN_BOOL else kind
-
-
 def _same_constant(a, b):
     """True if two elaboration-time values are interchangeable: equal, and of the
     same types throughout (1, True and uint8_t(1) build different hardware)."""
@@ -2287,6 +2282,15 @@ def _int_ctype_range(c_type):
         if signed
         else (0, (1 << width) - 1)
     )
+
+
+def _int_fits(c_type, into):
+    """True if both are integer C types and `into` holds every value of c_type."""
+    if not (_ctype_is_int(c_type) and _ctype_is_int(into)):
+        return False
+    low, high = _int_ctype_range(c_type)
+    into_low, into_high = _int_ctype_range(into)
+    return into_low <= low and high <= into_high
 
 
 def _names_of_ctx(node, ctx):
@@ -2375,14 +2379,15 @@ class FuncElaborator:
         self.joins = {}
         # The reverse of _BranchJoin.wires, for every join
         self._join_of_wire = {}
-        # VHDL-safe name of a local that got its type from what a runtime `if`
-        # assigned, plain constants among it -> its kind (see _TYPED), which is
-        # _TYPED once it has that type in native simulation too. A value the type
-        # can't hold can't be assigned to one.
+        # VHDL-safe name of a local whose type nobody wrote -> what native
+        # simulation holds for it (see _TYPED), which is _TYPED once it was
+        # assigned a value of the hardware's type. A value that type can't hold
+        # can't be assigned to one.
         # Replaced, never changed in place: _elab_if keeps the old one.
         self._untyped_locals = {}
-        # The kinds of the wires of expressions that read one, _TYPED left out
+        # The same for the wires of expressions that read one, _TYPED left out
         self._untyped_wires = {}
+        self._outer_expr = None  # the expression _elab_expr is elaborating, for errors
         # loop_instance_prefix: prepended to every submodule instance name so that
         # instances emitted inside unrolled loop iterations are uniquely named.
         # Nested loops accumulate: "FOR_i_0_FOR_j_2_" etc.
@@ -3546,7 +3551,7 @@ class FuncElaborator:
                 f"sim_assert(cond, msg=None) takes one or two positional arguments "
                 f"(at {_loc_str(self.src_file, stmt)})"
             )
-        cond_wire, cond_type = self._elab_expr(call.args[0])
+        cond_wire, cond_type = self._elab_expr(call.args[0], by_value=True)
         if cond_type != LOGIC.BOOL_C_TYPE:
             zero_wire, zero_type = self._elab_python_value(0, stmt)
             if _ctype_is_int(cond_type) and _ctype_is_int(zero_type):
@@ -3875,7 +3880,7 @@ class FuncElaborator:
                 stmt.value.value, target_ctype, stmt.value
             )
         else:
-            rhs_wire, rhs_type = self._elab_expr(stmt.value)
+            rhs_wire, rhs_type = self._elab_expr(stmt.value, by_value=True)
         # x[15:0] = y — bit-slice assign on a scalar integer wire
         if isinstance(target, ast.Subscript):
             if self._try_elab_bit_slice_assign(target, rhs_wire, rhs_type, stmt):
@@ -4152,7 +4157,7 @@ class FuncElaborator:
                             var_name, const_val, stmt.value
                         )
                     else:
-                        rhs_wire, _ = self._elab_expr(stmt.value)
+                        rhs_wire, _ = self._elab_expr(stmt.value, by_value=True)
                         self._write_ref((var_name,), rhs_wire, typ, stmt.value)
             else:
                 const_val = self._try_eval_const(stmt.value)
@@ -4162,7 +4167,7 @@ class FuncElaborator:
                 elif isinstance(const_val, (dict, list, tuple)):
                     self._elab_compound_init_from_pyval(var_name, const_val, stmt.value)
                 else:
-                    rhs_wire, _ = self._elab_expr(stmt.value)
+                    rhs_wire, _ = self._elab_expr(stmt.value, by_value=True)
                     self._write_ref((var_name,), rhs_wire, typ, stmt.value)
 
     def _elab_compound_init(self, base_name, init_node, context_node, path_toks=()):
@@ -4224,7 +4229,7 @@ class FuncElaborator:
                 base_name, const_val, context_node, path_toks
             )
         else:
-            rhs_wire, rhs_type = self._elab_expr(init_node)
+            rhs_wire, rhs_type = self._elab_expr(init_node, by_value=True)
             self._write_ref((base_name,) + path_toks, rhs_wire, rhs_type, context_node)
 
     def _elab_compound_init_from_pyval(
@@ -4307,7 +4312,7 @@ class FuncElaborator:
             self._elab_compound_init_from_pyval(RET, const_val, stmt.value)
             self._connect_compound_return(RET, stmt.value)
             return
-        result_wire, _ = self._elab_expr(stmt.value)
+        result_wire, _ = self._elab_expr(stmt.value, by_value=True)
         _connect(self.logic, result_wire, RET)
 
     def _connect_compound_return(self, ret_wire_name, ast_node):
@@ -4386,6 +4391,9 @@ class FuncElaborator:
         self._resolve_joins_read_by(stmt.iter)
         iter_val = self._try_eval_const(stmt.iter)
         if iter_val is None:
+            self._reject_untyped_constant(
+                stmt.iter, stmt.iter, "what a loop iterates over"
+            )
             raise ElaborationError(
                 f"for loop iter must be a constant iterable at elaboration "
                 f"time (it may reference a hardware wire): "
@@ -4542,7 +4550,7 @@ class FuncElaborator:
             return
 
         # ── Runtime condition ──
-        cond_wire, cond_type = self._elab_expr(stmt.test)
+        cond_wire, cond_type = self._elab_expr(stmt.test, by_value=True)
         if cond_type != LOGIC.BOOL_C_TYPE:
             # if num: → if num != 0:  (matches _elab_bool_op convention)
             zero_wire, zero_type = self._elab_python_value(0, stmt)
@@ -4637,7 +4645,7 @@ class FuncElaborator:
         # ── True branch ──
         self.logic.clock_enable_wires.append(true_ce_wire)
         if isinstance(stmt, ast.IfExp):
-            true_value = self._elab_expr(stmt.body)
+            true_value = self._elab_expr(stmt.body, by_value=True)
         else:
             for s in stmt.body:
                 self._elab_stmt(s)
@@ -4658,7 +4666,7 @@ class FuncElaborator:
         }
         self.logic.clock_enable_wires.append(false_ce_wire)
         if isinstance(stmt, ast.IfExp):
-            false_value = self._elab_expr(stmt.orelse)
+            false_value = self._elab_expr(stmt.orelse, by_value=True)
         else:
             for s in stmt.orelse:
                 self._elab_stmt(s)
@@ -4928,7 +4936,8 @@ class FuncElaborator:
             self._untyped_locals = {**self._untyped_locals, hw_name: untyped}
 
     def _join_ctype(self, join, order):
-        """(C type, kind) of a join's value; order is join.in_order()."""
+        """The C type of a join's value and what native simulation holds for it (see
+        _TYPED); order is join.in_order()."""
         typed = {}  # C type -> the line of the first `if` with such an arm
         plain = []  # ints and bools, which have no type of their own
         kind = frozenset()
@@ -4941,7 +4950,7 @@ class FuncElaborator:
                     c_type = self._constant_ctype(join, value[1])
                     if c_type is None:
                         plain.append(int(value[1]))
-                        kind |= _plain_kind(value[1])
+                        kind |= _PLAIN
                     else:
                         typed.setdefault(c_type, part.node.lineno)
                         kind |= _TYPED
@@ -5068,12 +5077,7 @@ class FuncElaborator:
         """Check and note the assignment of a value to a local in _untyped_locals.
         It must fit: nothing the user wrote gives the local's type."""
         c_type = self.env[hw_name][1]
-        fits = rhs_type == c_type
-        if not fits and _ctype_is_int(rhs_type) and _ctype_is_int(c_type):
-            low, high = _int_ctype_range(c_type)
-            rhs_low, rhs_high = _int_ctype_range(rhs_type)
-            fits = low <= rhs_low and rhs_high <= high
-        if not fits:
+        if rhs_type != c_type and not _int_fits(rhs_type, c_type):
             raise ElaborationError(
                 f"'{name}' in func '{self.func_name}' ({self.src_file}:{stmt.lineno}) "
                 f"is assigned a {rhs_type}, but it is a {c_type}: the type of what a "
@@ -5082,7 +5086,7 @@ class FuncElaborator:
             )
         kind = self._untyped_kind(stmt.value, rhs_wire)
         if rhs_type != c_type and not kind <= _PLAIN:
-            kind = _VARYING_TYPE | kind & _PLAIN
+            kind = _OTHER_TYPE
         self._untyped_locals = {**self._untyped_locals, hw_name: kind}
 
     def _is_plain_constant(self, expr):
@@ -5091,28 +5095,15 @@ class FuncElaborator:
         return isinstance(value, (int, bool)) and getattr(value, "_ctype", None) is None
 
     def _untyped_kind(self, expr, wire):
-        """The kind (see _TYPED) of expr, which was elaborated to wire."""
+        """What native simulation holds for expr, elaborated to wire (see _TYPED)."""
         if isinstance(expr, ast.Name):
             kind = self._untyped_locals.get(_sanitize_vhdl_name(expr.id), _TYPED)
         else:
             kind = self._untyped_wires.get(wire, _TYPED)
-        if kind == _TYPED and self._is_plain_constant(expr):
-            return _plain_kind(self._try_eval_const(expr))
-        return kind
+        return _PLAIN if kind == _TYPED and self._is_plain_constant(expr) else kind
 
-    def _reads_untyped(self, expr, wire):
-        """True if expr, elaborated to wire, has a type that nobody wrote because of
-        a local in _untyped_locals."""
-        return bool(self._untyped_names([expr])) and (
-            self._untyped_kind(expr, wire) != _TYPED
-        )
-
-    def _untyped_result(self, wire, kind):
-        if kind != _TYPED:
-            self._untyped_wires[wire] = kind
-
-    def _untyped_names(self, exprs):
-        """The locals in exprs that have a kind other than _TYPED, sorted."""
+    def _untyped_names(self, *exprs):
+        """The locals in exprs whose type nobody wrote, sorted."""
         if not self._untyped_locals:
             return []
         return sorted(
@@ -5126,129 +5117,80 @@ class FuncElaborator:
             }
         )
 
-    def _untyped_error(self, expr, *operands):
-        """The error for an expression whose value depends on the type of operands
-        that nobody wrote a type for."""
-        names = self._untyped_names(operands)
+    def _reads_untyped(self, expr, wire):
+        """True if nobody wrote the type of expr, elaborated to wire, because of a
+        local it reads."""
+        return bool(self._untyped_names(expr)) and (
+            self._untyped_kind(expr, wire) != _TYPED
+        )
+
+    def _untyped_error(self, expr, operand):
+        """The error for an expression that needs the type of an operand nobody wrote
+        a type for."""
+        names = self._untyped_names(operand)
         each = " and ".join(f"'{name}'" for name in names)
         return ElaborationError(
             f"The value of '{ast.unparse(expr)}' in func '{self.func_name}' "
-            f"({self.src_file}:{expr.lineno}) depends on the type of {each}, which a "
-            f"runtime `if` or `match` assigned a constant that has none. Declare "
+            f"({self.src_file}:{expr.lineno}) can depend on the type of {each}, which "
+            f"a runtime `if` or `match` assigned a constant that has none. Declare "
             f"{'it' if len(names) == 1 else 'each'} before the `if` with the type it "
             f"should have: '{names[0]}: <type>'."
         )
 
-    def _untyped_operands(self, expr, op_name, left, right):
-        """Prepare (wire, C type) operands of a binary operation or comparison of
-        which one may be of an _untyped_kind, so that the hardware computes what
-        native simulation does. Returns the operands to use and the result's kind,
-        or raises if the result depends on a type nobody wrote.
-
-        Between plain ints the result is exact, as in Python: `-` gets signed
-        operands and the bitwise operators one type that holds both. With a typed
-        value, a plain int acts as a literal, whose type is its own smallest one:
-        the operation is right as it is if that can't change the result's type, or
-        if the result can't wrap.
-        """
-        exprs = (
-            (expr.left, expr.comparators[0])
-            if isinstance(expr, ast.Compare)
-            else (expr.left, expr.right)
-        )
-        l_type, r_type = left[1], right[1]
-        if not (
-            self._untyped_names(exprs)
-            and _ctype_is_int(l_type)
-            and _ctype_is_int(r_type)
-        ):
-            return left, right, _TYPED
-        l_kind, r_kind = kinds = [
-            self._untyped_kind(e, o[0]) for e, o in zip(exprs, (left, right))
-        ]
-        if l_kind == r_kind == _TYPED:
-            return left, right, _TYPED
-        both_plain = l_kind | r_kind <= _PLAIN
-        # Python handles `True + x` itself, without x's type
-        python_bool = l_kind & _PLAIN_BOOL and not both_plain
-        l_signed, l_width = _ctype_info(l_type)
-        r_signed, r_width = _ctype_info(r_type)
-        if isinstance(expr, ast.Compare):
-            if both_plain:
-                return left, right, _PLAIN_BOOL
-            if python_bool or (l_kind != _TYPED and r_kind != _TYPED):
-                return left, right, _TYPED | _PLAIN_BOOL
-            return left, right, _TYPED
-        if op_name in (
-            LOGIC.BIN_OP_AND_NAME,
-            LOGIC.BIN_OP_OR_NAME,
-            LOGIC.BIN_OP_XOR_NAME,
-        ):
-            as_int = _PLAIN_INT if python_bool else frozenset()
-            if both_plain:
-                signed = l_signed or r_signed
-                width = max(
-                    l_width + (signed and not l_signed),
-                    r_width + (signed and not r_signed),
-                )
-                c_type = _int_ctype(signed, width)
-                kind = _PLAIN if l_kind & r_kind & _PLAIN_BOOL else _PLAIN_INT
-                return (left[0], c_type), (right[0], c_type), kind
-            if l_kind == _TYPED or (l_kind <= _PLAIN and r_kind == _TYPED):
-                # The typed operand's type, whichever side it is on
-                typed, other = (left, right) if l_kind == _TYPED else (right, left)
-                return typed, (other[0], typed[1]), _TYPED | as_int
-            if l_signed or r_signed:
-                raise self._untyped_error(expr, *exprs)
-            # Neither value is wider than the type of the operand that may be typed,
-            # or than what native simulation masks the result to
-            wide = l_type if l_kind & _TYPED else r_type
-            if not (l_kind | r_kind) & _VARYING_TYPE and (
-                max(l_width, r_width) == _ctype_info(wide)[1]
-                if l_kind <= _PLAIN or r_kind <= _PLAIN
-                else l_type == r_type
-            ):
-                kind = _TYPED if _TYPED in kinds else l_kind | r_kind
-                return (left[0], wide), (right[0], wide), kind | as_int
-            if op_name == LOGIC.BIN_OP_AND_NAME:
-                return left, right, _VARYING_TYPE
-            raise self._untyped_error(expr, *exprs)
-
-        # An int on the left of `*` is Python's to handle too
-        python_int = op_name in _MULT_OPS and l_kind & _PLAIN
-        if _TYPED in kinds and not (python_bool or python_int):
-
-            def result_type(c_types):
-                promoted = _arith_promote(*c_types)
-                return _arith_output_type(op_name, *promoted)
-
-            narrowest = [
-                t if k == _TYPED else LOGIC.BOOL_C_TYPE
-                for k, t in zip(kinds, (l_type, r_type))
-            ]
-            if result_type(narrowest) == result_type((l_type, r_type)):
-                return left, right, _TYPED
-        kind = _PLAIN_INT if both_plain else _VARYING_TYPE
-        if op_name == LOGIC.BIN_OP_MINUS_NAME:
-            if both_plain and not (l_signed or r_signed):
-                return (
-                    (left[0], _int_ctype(True, l_width + 1)),
-                    (right[0], _int_ctype(True, r_width + 1)),
-                    kind,
-                )
-            typed_signed = any(
-                k == _TYPED and signed for k, signed in zip(kinds, (l_signed, r_signed))
+    def _reject_untyped_constant(self, expr, operand, what):
+        """Raise if operand, which must be a constant, reads a local that a runtime
+        `if` chose the value of. what names the operand's role in the message."""
+        names = self._untyped_names(operand)
+        if names:
+            raise ElaborationError(
+                f"'{ast.unparse(expr)}' in func '{self.func_name}' ({self.src_file}:"
+                f"{expr.lineno}): {what} must be a compile-time constant, but a "
+                f"runtime `if` or `match` chooses the value of "
+                f"{' and '.join(repr(name) for name in names)}. Write the operation "
+                f"in each branch, where the value is a constant."
             )
-            if not (both_plain or typed_signed):
-                raise self._untyped_error(expr, *exprs)
-        elif op_name == LOGIC.BIN_OP_DIV_NAME and both_plain:
-            raise self._untyped_error(expr, *exprs)  # a float in Python
-        elif op_name in (LOGIC.BIN_OP_DIV_NAME, LOGIC.BIN_OP_MOD_NAME) and (
-            l_signed or r_signed
-        ):
-            # Python rounds down, the hardware toward zero
-            raise self._untyped_error(expr, *exprs)
-        return left, right, kind
+
+    def _untyped_operands(self, expr, left, right):
+        """The (wire, C type) operands of `+`, `&`, `|`, `^` or a comparison, elaborated
+        by value, as the hardware should take them, and what native simulation holds
+        for the result (see _TYPED).
+
+        A comparison and a sum have the same value whatever types hold the operands.
+        `&` does if neither is signed. Otherwise the bitwise operators take the left
+        operand's type, or the right one's if the left is a constant. It must be one the
+        user wrote, or already hold the other operand. Native simulation takes the typed
+        operand's when the other is a plain int, so if either can be both, the types must
+        be the same."""
+        r_expr = expr.comparators[0] if isinstance(expr, ast.Compare) else expr.right
+        l_type, r_type = left[1], right[1]
+        l_kind = self._untyped_kind(expr.left, left[0])
+        r_kind = self._untyped_kind(r_expr, right[0])
+        l_untyped = self._reads_untyped(expr.left, left[0])
+        if not (l_untyped or self._reads_untyped(r_expr, right[0])):
+            return left, right, _TYPED
+        if not (_ctype_is_int(l_type) and _ctype_is_int(r_type)):
+            raise self._untyped_error(expr, expr)
+        both_plain = l_kind == r_kind == _PLAIN
+        if isinstance(expr, ast.Compare):
+            return left, right, _PLAIN if both_plain else _TYPED | _PLAIN
+        kind = _PLAIN if both_plain else _OTHER_TYPE | _PLAIN
+        if isinstance(expr.op, ast.Add):
+            return left, right, kind
+        (l_signed, l_width), (r_signed, r_width) = map(_ctype_info, (l_type, r_type))
+        if isinstance(expr.op, ast.BitAnd) and not (l_signed or r_signed):
+            c_type = l_type if l_width < r_width else r_type
+        elif l_kind == _TYPED:
+            c_type = l_type
+        else:
+            c_type, other, o_kind = (
+                (l_type, r_type, r_kind) if l_untyped else (r_type, l_type, l_kind)
+            )
+            if _OTHER_TYPE & (l_kind | r_kind) or not (
+                c_type == other or (o_kind == _PLAIN and _int_fits(other, c_type))
+            ):
+                raise self._untyped_error(expr, expr)
+            kind = _PLAIN if both_plain else _TYPED | _PLAIN
+        return (left[0], c_type), (right[0], c_type), kind
 
     def _elab_match(self, stmt):
         """Evaluate the subject once, then elaborate the first matching case."""
@@ -5270,7 +5212,7 @@ class FuncElaborator:
         if const is not None:
             self.const_env[subject.id] = const
         else:
-            wire, ctype = self._elab_expr(stmt.subject)
+            wire, ctype = self._elab_expr(stmt.subject, by_value=True)
             bindings[subject.id] = (wire, ctype)
             enum = self.parser_state.enum_info_dict.get(ctype)
 
@@ -5415,7 +5357,27 @@ class FuncElaborator:
 
     # ── expressions ──────────────────────────
 
-    def _elab_expr(self, expr):
+    def _elab_expr(self, expr, by_value=False):
+        """Elaborate an expression to a (wire, C type).
+
+        by_value: the caller uses only the number expr has, or passes on what is
+        known of its type (_untyped_wires). Without it, an expr whose type nobody
+        wrote is an error: see _TYPED. So a new use of an operand is refused until
+        it is known not to depend on the type."""
+        outer, self._outer_expr = self._outer_expr, expr
+        try:
+            wire, c_type = self._elab_expr_node(expr)
+        finally:
+            self._outer_expr = outer
+        if isinstance(expr, ast.Name):
+            kind = self._untyped_locals.get(_sanitize_vhdl_name(expr.id), _TYPED)
+            if kind != _TYPED:
+                self._untyped_wires[wire] = kind
+        if not by_value and self._reads_untyped(expr, wire):
+            raise self._untyped_error(outer or expr, expr)
+        return wire, c_type
+
+    def _elab_expr_node(self, expr):
         if isinstance(expr, ast.Name):
             return self._elab_name(expr)
         elif isinstance(expr, ast.Constant):
@@ -5470,6 +5432,15 @@ class FuncElaborator:
             return self._elab_if_expr(expr)
         else:
             raise NotImplementedError(f"Unsupported expr: {ast.dump(expr)}")
+
+    def _elab_index(self, expr):
+        """The wire of a run-time array index. Python counts a negative one from the
+        end, so the type of a local that a runtime `if` first assigned must not allow
+        one."""
+        wire, c_type = self._elab_expr(expr, by_value=True)
+        if self._reads_untyped(expr, wire) and _ctype_info(c_type)[0]:
+            raise self._untyped_error(self._outer_expr or expr, expr)
+        return wire
 
     def _elab_name(self, expr):
         python_name = expr.id
@@ -5618,6 +5589,7 @@ class FuncElaborator:
             const_val = self._try_eval_const(expr)
             if const_val is not None:
                 return self._elab_python_value(const_val, expr)
+            self._reject_untyped_constant(expr, expr, "an index into a Python value")
             raise ElaborationError(
                 f"Unknown reference base '{base_var}' in func '{self.func_name}'"
             )
@@ -5665,6 +5637,7 @@ class FuncElaborator:
             high_val = self._try_resolve_int_constant(slc.lower)
             low_val = self._try_resolve_int_constant(slc.upper)
             if high_val is None or low_val is None:
+                self._reject_untyped_constant(slc, slc, "a bit position")
                 raise ElaborationError(
                     f"{what} bounds on '{base_desc}' must be compile-time constants"
                 )
@@ -5677,6 +5650,7 @@ class FuncElaborator:
                 # A slice object in const_env, e.g. S = slice(hi, lo); x[S]
                 slice_val = self._try_eval_const(slc)
                 if not isinstance(slice_val, slice):
+                    self._reject_untyped_constant(slc, slc, "a bit position")
                     return None
                 if slice_val.start is None or slice_val.stop is None:
                     raise ElaborationError(
@@ -5713,7 +5687,7 @@ class FuncElaborator:
                 base_type = self.parser_state.global_vars[base_key].type_name
             if not _ctype_is_int(base_type):
                 return None
-            base_wire, base_type = self._elab_name(base_node)
+            base_wire, base_type = self._elab_expr(base_node)
             base_desc = base_node.id
         elif isinstance(base_node, ast.Attribute) or (
             isinstance(base_node, ast.Subscript)
@@ -5766,8 +5740,6 @@ class FuncElaborator:
             raise ElaborationError("Tuple concat requires at least 2 elements")
 
         acc_wire, acc_type = self._elab_expr(expr.elts[0])
-        if self._reads_untyped(expr.elts[0], acc_wire):
-            raise self._untyped_error(expr, expr.elts[0])
         if not _ctype_is_int(acc_type) or _ctype_info(acc_type)[0]:
             raise ElaborationError(
                 f"Tuple concat element must be an unsigned integer type, got {acc_type!r}"
@@ -5775,8 +5747,6 @@ class FuncElaborator:
 
         for elt in expr.elts[1:]:
             elt_wire, elt_type = self._elab_expr(elt)
-            if self._reads_untyped(elt, elt_wire):
-                raise self._untyped_error(expr, elt)
             if not _ctype_is_int(elt_type) or _ctype_info(elt_type)[0]:
                 raise ElaborationError(
                     f"Tuple concat element must be an unsigned integer type, got {elt_type!r}"
@@ -5825,6 +5795,8 @@ class FuncElaborator:
         old_wire, base_type = self.env[x_name]
         if not _ctype_is_int(base_type):
             return False
+        if self._untyped_names(base_node):
+            raise self._untyped_error(target, base_node)
 
         bounds = self._bit_bounds(
             target.slice, base_node.id, base_type, "Bit-slice assign"
@@ -5849,6 +5821,9 @@ class FuncElaborator:
             raise ElaborationError(
                 f"Bit-slice assign RHS must be an integer type, got {rhs_type!r}"
             )
+        if self._reads_untyped(stmt.value, rhs_wire):
+            # The number of bits has to be the target's
+            raise self._untyped_error(stmt, stmt.value)
         _, rhs_w = _ctype_info(rhs_type)
         if rhs_w != expected_rhs_w:
             raise ElaborationError(
@@ -6050,9 +6025,9 @@ class FuncElaborator:
         cond_val = self._try_eval_const(expr.test)
         if cond_val is not None:
             if cond_val:
-                return self._elab_expr(expr.body)
+                return self._elab_expr(expr.body, by_value=True)
             else:
-                return self._elab_expr(expr.orelse)
+                return self._elab_expr(expr.orelse, by_value=True)
 
         # ------------------------------------------------------------
         # Runtime condition
@@ -6062,7 +6037,7 @@ class FuncElaborator:
                 expr
             )
         else:
-            cond_wire, cond_type = self._elab_expr(expr.test)
+            cond_wire, cond_type = self._elab_expr(expr.test, by_value=True)
 
             # Match _elab_if() semantics:
             # if x:   ==>   if x != 0:
@@ -6106,8 +6081,8 @@ class FuncElaborator:
             # ------------------------------------------------------------
             # Elaborate both branch expressions
             # ------------------------------------------------------------
-            true_wire, true_type = self._elab_expr(expr.body)
-            false_wire, false_type = self._elab_expr(expr.orelse)
+            true_wire, true_type = self._elab_expr(expr.body, by_value=True)
+            false_wire, false_type = self._elab_expr(expr.orelse, by_value=True)
 
         if true_type != false_type:
             raise ElaborationError(
@@ -6138,29 +6113,22 @@ class FuncElaborator:
             expr,
             self.src_file,
         )
-        if self._untyped_names([expr.body, expr.orelse]):
-            self._untyped_result(
-                mux_output,
-                self._untyped_kind(expr.body, true_wire)
-                | self._untyped_kind(expr.orelse, false_wire),
-            )
+        if self._untyped_names(expr.body, expr.orelse):
+            self._untyped_wires[mux_output] = self._untyped_kind(
+                expr.body, true_wire
+            ) | self._untyped_kind(expr.orelse, false_wire)
         return mux_output, true_type
 
     def _elab_unary(self, expr):
-        if isinstance(expr.op, ast.Not) and self._untyped_names([expr.operand]):
+        if isinstance(expr.op, ast.Not) and self._untyped_names(expr.operand):
             is_zero = ast.Compare(
                 left=expr.operand, ops=[ast.Eq()], comparators=[ast.Constant(value=0)]
             )
             ast.copy_location(is_zero, expr)
             ast.copy_location(is_zero.comparators[0], expr)
-            return self._elab_expr(is_zero)
+            return self._elab_expr(is_zero, by_value=True)
         op_name = UNARY_OP_MAP[type(expr.op)]
         operand_wire, typ = self._elab_expr(expr.operand)
-        untyped = _TYPED
-        if self._untyped_names([expr.operand]):
-            untyped = _kind_as_int(self._untyped_kind(expr.operand, operand_wire))
-        if untyped != _TYPED and isinstance(expr.op, ast.Invert):
-            raise self._untyped_error(expr, expr.operand)
 
         # Check for user-registered unary operator overload.
         import pypeline as _pypeline
@@ -6188,7 +6156,6 @@ class FuncElaborator:
                 expr,
                 self.src_file,
             )
-            self._untyped_result(port_return, untyped)
             return port_return, ret_type
 
         # Built-in path.
@@ -6210,7 +6177,6 @@ class FuncElaborator:
             expr,
             self.src_file,
         )
-        self._untyped_result(port_return, untyped)
         return port_return, ret_type
 
     def _try_resolve_int_constant(self, expr):
@@ -6273,7 +6239,7 @@ class FuncElaborator:
                     ),
                     value,
                 )
-            return self._elab_expr(ast.fix_missing_locations(synth))
+            return self._elab_expr(ast.fix_missing_locations(synth), by_value=True)
 
         synth = wrap_neq0(expr.values[0])
         for v in expr.values[1:]:
@@ -6286,11 +6252,7 @@ class FuncElaborator:
                 synth.lineno = expr.values[0].lineno
                 synth.col_offset = expr.values[0].col_offset
             ast.fix_missing_locations(synth)
-        result = self._elab_expr(synth)
-        if self._untyped_names(expr.values):
-            # In Python `and` and `or` give one of the operands
-            self._untyped_result(result[0], _TYPED | _PLAIN_BOOL)
-        return result
+        return self._elab_expr(synth, by_value=True)
 
     def _elab_binop(self, expr):
         # If all operands are elaboration-time constants (e.g. n_bits - 1 - i where
@@ -6307,13 +6269,6 @@ class FuncElaborator:
             amount = self._try_resolve_int_constant(expr.right)
             if amount is not None:
                 left_wire, l_type = self._elab_expr(expr.left)
-                untyped = self._untyped_kind(expr.left, left_wire)
-                if untyped != _TYPED and op_name == LOGIC.BIN_OP_SL_NAME:
-                    if not untyped <= _PLAIN:
-                        raise self._untyped_error(expr, expr.left)
-                    # Python's int has room for every bit
-                    signed, width = _ctype_info(l_type)
-                    l_type = _int_ctype(signed, width + amount)
                 amount_str = str(amount)
                 func_base_name = f"{LOGIC.CONST_PREFIX}{op_name}_{amount_str}"
                 func_name = f"{func_base_name}_{l_type}"
@@ -6329,7 +6284,6 @@ class FuncElaborator:
                     expr,
                     self.src_file,
                 )
-                self._untyped_result(port_return, _kind_as_int(untyped))
                 return port_return, l_type
             else:
                 # Variable shift — look up user-registered operator implementation.
@@ -6337,11 +6291,6 @@ class FuncElaborator:
 
                 left_wire, l_type = self._elab_expr(expr.left)
                 right_wire, r_type = self._elab_expr(expr.right)
-                if (
-                    self._untyped_names([expr.left, expr.right])
-                    and self._untyped_kind(expr.left, left_wire) != _TYPED
-                ):
-                    raise self._untyped_error(expr, expr.left, expr.right)
                 key = (op_name, l_type, r_type)
                 impl_name = _pypeline._operator_registry.get(key)
                 if impl_name is None:
@@ -6384,9 +6333,13 @@ class FuncElaborator:
                 )
                 return port_return, ret_type
 
-        (left_wire, l_type), (right_wire, r_type), untyped = self._untyped_operands(
-            expr, op_name, self._elab_expr(expr.left), self._elab_expr(expr.right)
-        )
+        by_value = isinstance(expr.op, (ast.Add, ast.BitAnd, ast.BitOr, ast.BitXor))
+        left = self._elab_expr(expr.left, by_value)
+        right = self._elab_expr(expr.right, by_value)
+        untyped = _TYPED
+        if by_value:
+            left, right, untyped = self._untyped_operands(expr, left, right)
+        (left_wire, l_type), (right_wire, r_type) = left, right
 
         # General registered operator check — covers any op (e.g. + on struct types).
         import pypeline as _pypeline
@@ -6401,6 +6354,9 @@ class FuncElaborator:
         if _gen_impl is _pypeline.INFERRED:
             _gen_impl = None
         if _gen_impl is not None:
+            if untyped != _TYPED and not _is_library_operator(_gen_impl):
+                # The operands' types chose it, and it can do anything with them
+                raise self._untyped_error(expr, expr)
             _callee = self._resolve_registered_impl(_gen_impl, expr)
             self._record_operator_impl(_callee, op_name)
             _inst = self._inst(
@@ -6418,7 +6374,8 @@ class FuncElaborator:
                 expr,
                 self.src_file,
             )
-            self._untyped_result(_port_ret, untyped)
+            if untyped != _TYPED:
+                self._untyped_wires[_port_ret] = untyped
             return _port_ret, _ret_type
 
         if op_name in _ARITH_OPS and _ctype_is_int(l_type) and _ctype_is_int(r_type):
@@ -6451,16 +6408,16 @@ class FuncElaborator:
             expr,
             self.src_file,
         )
-        self._untyped_result(port_return, untyped)
+        if untyped != _TYPED:
+            self._untyped_wires[port_return] = untyped
         return port_return, out_type
 
     def _elab_compare(self, expr):
         op_name = BIN_OP_MAP[type(expr.ops[0])]
         (left_wire, l_type), (right_wire, r_type), untyped = self._untyped_operands(
             expr,
-            op_name,
-            self._elab_expr(expr.left),
-            self._elab_expr(expr.comparators[0]),
+            self._elab_expr(expr.left, by_value=True),
+            self._elab_expr(expr.comparators[0], by_value=True),
         )
 
         # Registered operator check — comparisons are overloadable like any
@@ -6478,6 +6435,9 @@ class FuncElaborator:
         if _gen_impl is _pypeline.INFERRED:
             _gen_impl = None
         if _gen_impl is not None:
+            if untyped != _TYPED and not _is_library_operator(_gen_impl):
+                # The operands' types chose it, and it can do anything with them
+                raise self._untyped_error(expr, expr)
             _callee = self._resolve_registered_impl(_gen_impl, expr)
             self._record_operator_impl(_callee, op_name)
             _inst = self._inst(
@@ -6495,7 +6455,8 @@ class FuncElaborator:
                 expr,
                 self.src_file,
             )
-            self._untyped_result(_port_ret, untyped)
+            if untyped != _TYPED:
+                self._untyped_wires[_port_ret] = untyped
             return _port_ret, _ret_type
 
         # Sign-promote so the VHDL backend compares matching-sign types.
@@ -6518,7 +6479,8 @@ class FuncElaborator:
             expr,
             self.src_file,
         )
-        self._untyped_result(port_return, untyped)
+        if untyped != _TYPED:
+            self._untyped_wires[port_return] = untyped
         return port_return, LOGIC.BOOL_C_TYPE
 
     def _elab_call(self, expr):
@@ -6963,7 +6925,7 @@ class FuncElaborator:
                 else:
                     arg_wire, arg_typ = self._read_ref((synth_name,), port_typ, arg_expr)
             else:
-                arg_wire, arg_typ = self._elab_expr(arg_expr)
+                arg_wire, arg_typ = self._elab_expr(arg_expr, by_value=True)
                 # A scalar int/char argument whose type differs from the
                 # parameter's (ex. the uint9 of `c + 100` into a uint16_t
                 # parameter) converts at the call boundary, exactly like
@@ -7072,7 +7034,8 @@ class FuncElaborator:
         indices = {}
         for i, token in enumerate(tokens):
             if _is_var_tok(token):
-                wire, typ = self._elab_expr(token)
+                wire = self._elab_index(token)
+                typ = self.logic.wire_to_c_type[wire]
                 name = self._inline_ctor_name(expr) + f"_method_index_{i}"
                 self.env[name] = (wire, typ)
                 self.logic.wire_to_c_type[name] = typ
@@ -7267,7 +7230,9 @@ class FuncElaborator:
             self._elab_compound_init(synth_name, arg_node, arg_node)
             arg_wire, src_str = self._read_ref((synth_name,), src_str, arg_node)
         else:
-            arg_wire, src_str = self._elab_expr(arg_node)
+            arg_wire, src_str = self._elab_expr(
+                arg_node, by_value=_ctype_is_int(dst_str) or dst_str == "char"
+            )
         if src_str == dst_str and not self._reads_untyped(arg_node, arg_wire):
             return arg_wire, dst_str  # identity cast: free, no new wire
         # Built-in scalar-int/char lowering applies only when BOTH sides are
@@ -7715,6 +7680,7 @@ class FuncElaborator:
         def _require_const(arg, label):
             val = self._try_resolve_int_constant(arg)
             if val is None:
+                self._reject_untyped_constant(expr, arg, f"'{label}'")
                 raise ElaborationError(
                     f"{callee_name}: '{label}' must be a compile-time constant"
                 )
@@ -7737,9 +7703,6 @@ class FuncElaborator:
                 )
 
         def _emit(func_name, port_names, in_types, out_type, port_wires, consts=()):
-            for arg, wire in zip(args, port_wires):
-                if self._reads_untyped(arg, wire):
-                    raise self._untyped_error(expr, arg)
             _register_bit_manip_logic(
                 func_name, port_names, in_types, out_type, self.parser_state
             )
@@ -8569,7 +8532,7 @@ class FuncElaborator:
             if _is_var_tok(tok):
                 dim_size = _array_first_dim(current_type)
                 select_type = _select_type_for_dim(dim_size)
-                index_wire, _ = self._elab_expr(tok)
+                index_wire = self._elab_index(tok)
                 var_dim_info.append((dim_size, select_type, index_wire))
                 current_type = _array_elem_type(current_type)
             elif isinstance(tok, int):
@@ -8662,7 +8625,7 @@ class FuncElaborator:
             if _is_var_tok(tok):
                 dim_size = _array_first_dim(current_type)
                 select_type = _select_type_for_dim(dim_size)
-                index_wire, _ = self._elab_expr(tok)
+                index_wire = self._elab_index(tok)
                 var_dim_info.append((dim_size, select_type, index_wire))
                 current_type = _array_elem_type(current_type)
             elif isinstance(tok, int):

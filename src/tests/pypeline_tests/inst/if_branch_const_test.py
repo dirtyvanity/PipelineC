@@ -15,8 +15,9 @@ makes the others hardware when they are read. main reads, every cycle:
 - a negative constant with a positive one, and True and False;
 - a choice used as an array index, in arithmetic, and by a helper with a loop;
 - a constant both arms agree on, which still indexes a Python list;
-- shifts, subtraction, negation, bit operations, comparisons and copies, whose
-  results need more bits than the constants do.
+- sums, bit operations, comparisons, copies, casts and arguments, some of whose
+  results need more bits than the constants do. if_branch_local_error_test.py has
+  the operations that stop the build.
 
 Every choice is checked against a hardware local declared before the `if`.
 Registered in native_vs_vhdl_sim (pypeline_sim_debug.py, --comb): native
@@ -55,6 +56,11 @@ def last_match(value: uint4_t) -> uint8_t:
 
 
 @hw_func
+def doubled(value: uint8_t) -> uint8_t:
+    return value << 1
+
+
+@hw_func
 def compute(c0: uint1_t, c1: uint1_t, a: uint8_t, s: int8_t) -> int16_t[14]:
     k = 1 if c0 else 0
     n = -3 if c1 else 4
@@ -72,20 +78,20 @@ def compute(c0: uint1_t, c1: uint1_t, a: uint8_t, s: int8_t) -> int16_t[14]:
     else:
         chosen = 0
     results: int16_t[14]
-    results[0] = k << 4
-    results[1] = (k + 1) << 4
-    results[2] = k - 5
-    results[3] = ((k - 5) << 3) >> 1
-    results[4] = (-n) << 4
-    results[5] = copy << 6
-    results[6] = late << 2
-    results[7] = (carry << 1) | negative
-    results[8] = (n & 6) ^ k
-    results[9] = chosen << 2
-    results[10] = (n * n) - 20
-    results[11] = s - n
-    results[12] = a + (k << 9)
-    results[13] = uint1_t(not (n << 1)) + (n - 1 < k)
+    results[0] = k + 300
+    results[1] = a + k + 1
+    results[2] = copy + late
+    results[3] = s + n
+    results[4] = k ^ 1
+    results[5] = n ^ k
+    results[6] = a ^ n
+    results[7] = a & n
+    results[8] = carry | negative
+    results[9] = chosen if c0 else 3
+    results[10] = (n < k) + (a > n)
+    results[11] = uint1_t(not (n + 3))
+    results[12] = uint8_t(n) - a
+    results[13] = doubled(k)
     return results
 
 
@@ -95,34 +101,37 @@ def compute_declared(c0: uint1_t, c1: uint1_t, a: uint8_t, s: int8_t) -> int16_t
     k: int16_t = 0
     n: int16_t = 4
     late: int16_t = 1
+    a_wide: int16_t = a
     if c0:
         k = 1
     chosen: int16_t = 0
-    less: int16_t = 0
-    flags: int16_t = k + k
-    masked: int16_t = 4
     if c1:
         n = -3
         late = k
         chosen = k
-        less = 1
-        flags = flags + 1
-        masked = 4
+    low: uint8_t = n
     results: int16_t[14]
-    results[0] = k * 16
-    results[1] = k * 16 + 16
-    results[2] = k - 5
-    results[3] = k * 4 - 20
-    results[4] = n * -16
-    results[5] = k * 64
-    results[6] = late * 4
-    results[7] = flags
-    results[8] = masked + k
-    results[9] = chosen * 4
-    results[10] = n * n - 20
-    results[11] = s - n
-    results[12] = a + k * 512
-    results[13] = less
+    results[0] = k + 300
+    results[1] = a_wide + k + 1
+    results[2] = k + late
+    results[3] = s + n
+    results[4] = 1 - k
+    results[5] = n ^ k
+    results[6] = a ^ low
+    results[7] = a & low
+    results[8] = c0 | c1
+    results[9] = 3
+    if c0:
+        results[9] = chosen
+    less: int16_t = 0
+    if n < k:
+        less = 1
+    if a_wide > n:
+        less = less + 1
+    results[10] = less
+    results[11] = c1
+    results[12] = low - a
+    results[13] = k * 2
     return results
 
 
@@ -221,8 +230,8 @@ def main():
     want_computed = compute_declared(c0, c1, a, s)
 
     sim_print(
-        f"count={count} if={by_if} ternary={by_ternary} elif={by_elif} "
-        f"nested={nested} match={by_match} before={before} signed={signed} "
+        f"count={count} if={uint16_t(by_if)} ternary={uint16_t(by_ternary)} elif={uint16_t(by_elif)} "
+        f"nested={uint16_t(nested)} match={uint16_t(by_match)} before={uint16_t(before)} signed={int8_t(signed)} "
         f"element={element} entry={entry} total={total} last={last}",
         debug=True,
     )

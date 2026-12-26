@@ -1130,14 +1130,15 @@ can hold, and building a mux for each would change the hardware of designs that 
   before it.
 
 Native simulation has no such type: it holds a Python int or bool, or a typed value from
-one arm and an int from the other. `_untyped_locals` keeps which of them the local may be,
-its kind (see `_TYPED`), and `_untyped_wires` does so for each expression that reads it.
-The number is the same in all of them, so only an operation whose result depends on its
-operands' types looks at the kind (`_untyped_operands`, `_elab_binop`, `_elab_unary`).
-Between plain ints it is exact, as in Python: `<<` widens and `-` is signed. With a typed
-operand it is built as usual if the constant's type can't change the result. Anything else
-(`~k`, `k` in a concatenation, `a - k` for an unsigned `a` narrower than `k`) is an error
-that says to declare the local.
+one arm and an int from the other. `_untyped_locals` keeps which of them the local may be
+(see `_TYPED`), and `_untyped_wires` does so for each expression that reads it. The number
+is the same in all of them, so such a value can be used only where nothing but the number
+counts. `_elab_expr` raises an error that says to declare the local, unless its caller
+passes `by_value=True`. Those callers convert the value to a type the user wrote (an
+assignment, an argument, a cast, `return`), test it, index an array with it, or pass on
+what is known of its type (a ternary's arms, and the operands of `+`, `&`, `|`, `^` and
+comparisons, in `_untyped_operands`). So a new use of an operand is an error until someone
+finds that it can't depend on the type and says so there.
 
 The MUX uses the values the arms had at the `if`, which the join keeps (`env` and alias
 entries of that local), so a wire read later is not affected by assignments in between.
@@ -1146,8 +1147,8 @@ wire back to its join, so that a constant can still take the type of the other a
 value after the `if`. A write to part of the local (`v.x = a`, `v[i] = a`) resolves the
 join too, since the rest of the value stays. Its target only loads the name, so
 `_join_locals` looks at every join the `if` loads, and `_local_value` compares the alias
-chain with the join's wire to tell such a write from a read. `_prescan_branches` applies the same rule to constants in the
-pre-scan for written global wires.
+chain with the join's wire to tell such a write from a read. `_prescan_branches` applies
+the same rule to constants in the pre-scan for written global wires.
 
 A name declared before the `if` (`value: uint8_t`) is muxed by step 14.
 
