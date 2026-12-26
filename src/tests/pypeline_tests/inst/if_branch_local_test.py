@@ -13,7 +13,8 @@ functions that choose a value in each form:
   value an earlier one chose;
 - a hardware value in one arm and a constant in the other;
 - a constant, plain or with a type, that one arm of a later `if` replaces with a
-  hardware value;
+  hardware value, and one that both arms, an elif chain, a match, a ternary or
+  an `if` in an unrolled loop replaces;
 - values of several types: a signed and a one-bit integer, a struct (built from
   hardware and from constants), arrays of each, and an enum;
 - a tuple swap, a hardware loop index, an unrolled loop that keeps the last hit,
@@ -250,6 +251,39 @@ def replace_typed_const(sel: uint2_t, a: uint8_t) -> uint8_t:
 
 
 @hw_func
+def replace_const_forms(low: uint2_t, a: uint8_t, b: uint8_t) -> uint8_t[5]:
+    both = 0
+    if low[0]:
+        both = a
+    else:
+        both = b
+    chain = 1
+    if low == 1:
+        chain = a
+    elif low == 2:
+        chain = b
+    matched = 2
+    match low:
+        case 1:
+            matched = a
+        case 3:
+            matched = b
+    ternary = 3
+    ternary = a if low[1] else ternary
+    looped = 4
+    for i in range(4):
+        if low == i:
+            looped = a ^ i
+    results: uint8_t[5]
+    results[0] = both
+    results[1] = chain
+    results[2] = matched
+    results[3] = ternary
+    results[4] = looped
+    return results
+
+
+@hw_func
 def triple(a: uint8_t) -> uint8_t:
     return a * 3
 
@@ -343,6 +377,23 @@ def top():
     typed_want: uint8_t = 0
     if low == 3:
         typed_want = a * 3
+    forms_want: uint8_t[5]
+    forms_want[0] = b
+    forms_want[1] = 1
+    forms_want[2] = 2
+    forms_want[3] = 3
+    forms_want[4] = a ^ low
+    if c0:
+        forms_want[0] = a
+    if c1:
+        forms_want[3] = a
+    if low == 1:
+        forms_want[1] = a
+        forms_want[2] = a
+    if low == 2:
+        forms_want[1] = b
+    if low == 3:
+        forms_want[2] = b
 
     by_if = choose_if(c0, a, b)
     by_ternary = choose_ternary(c0, a, b)
@@ -364,6 +415,7 @@ def top():
     logged = choose_logged(c0, a, b)
     replaced = replace_const(c0, a)
     typed = replace_typed_const(low, a)
+    forms = replace_const_forms(low, a, b)
     state_ok: uint1_t = state == enum_want
 
     sim_print(
@@ -373,7 +425,8 @@ def top():
         f"const_pair={const_pair.x},{const_pair.y[0]},{const_pair.y[1]} "
         f"element={element} pair_x={pair_x} state_ok={state_ok} swapped={swapped} "
         f"hit={hit} augmented={augmented} logged={logged} "
-        f"replaced={replaced} typed={typed}",
+        f"replaced={replaced} typed={typed} both={forms[0]} chain={forms[1]} "
+        f"matched={forms[2]} ternary_const={forms[3]} looped={forms[4]}",
         debug=True,
     )
     sim_assert(by_if == first, "if/else")
@@ -397,6 +450,8 @@ def top():
     sim_assert(logged == first, "passed to a simulation-only call")
     sim_assert(replaced == replaced_want, "constant replaced in one arm")
     sim_assert(typed == typed_want, "typed constant replaced in one arm")
+    for i in range(5):
+        sim_assert(forms[i] == forms_want[i], "constant replaced in each form")
     if count == 15:
         sim_finish()
     count += 1
