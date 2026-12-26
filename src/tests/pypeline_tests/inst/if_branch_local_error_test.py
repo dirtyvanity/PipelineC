@@ -340,6 +340,33 @@ def test_later_value_wider_than_the_constants():
     )
 
 
+def test_result_that_depends_on_the_type():
+    # Nothing says how wide `k` is, and native simulation would hold a Python int
+    for name, setup, expr in (
+        ("invert", "k = 0\nif c:\n    k = 3", "~k"),
+        ("invert_copy", "k = 0\nif c:\n    k = 3\nj = k", "~(j + 1)"),
+        ("unsigned_minus", "k = 0\nif c:\n    k = 300", "a - k"),
+        ("bool_minus", "k = False\nif c:\n    k = True", "k - a"),
+        ("shift_typed_or_constant", "k = 0\nif c:\n    k = a", "k << 4"),
+        ("shift_sum", "k = 0\nif c:\n    k = 300", "a + k << 4"),
+    ):
+        used = "j" if "j" in expr else "k"
+        check_error(
+            name,
+            f"{setup}\nout: uint16_t = {expr}\nreturn out",
+            f"The value of '{expr}' in func 'top'",
+            f"{name}.py:{FIRST_LINE + setup.count(chr(10)) + 1}",
+            f"depends on the type of '{used}'",
+            f"'{used}: <type>'",
+        )
+        # With the type declared, it builds
+        parse(
+            f"{name}_declared",
+            setup.replace("k = ", "k: uint16_t = ", 1).replace("j = ", "j: uint16_t = ")
+            + f"\nout: uint16_t = {expr}\nreturn out",
+        )
+
+
 def test_agreed_constant_builds_no_mux():
     agreed = """
         if c:

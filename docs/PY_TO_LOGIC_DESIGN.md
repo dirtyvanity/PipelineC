@@ -1124,10 +1124,20 @@ can hold, and building a mux for each would change the hardware of designs that 
   constant takes that type and must fit in it.
 - With plain constants only, the type is the smallest that holds them all
   (`_infer_const_ctype`). The user wrote no width, so a later assignment of a value it
-  can't hold is an error (`_const_typed_locals`), not a truncation.
+  can't hold is an error (`_assign_untyped_local`), not a truncation.
 - A name that some path leaves unassigned is an error, as is a value hardware can't select
   (a string, a type). Each names the local and the `if`, and says to declare the local
   before it.
+
+Native simulation has no such type: it holds a Python int or bool, or a typed value from
+one arm and an int from the other. `_untyped_locals` keeps which of them the local may be,
+its kind (see `_TYPED`), and `_untyped_wires` does so for each expression that reads it.
+The number is the same in all of them, so only an operation whose result depends on its
+operands' types looks at the kind (`_untyped_operands`, `_elab_binop`, `_elab_unary`).
+Between plain ints it is exact, as in Python: `<<` widens and `-` is signed. With a typed
+operand it is built as usual if the constant's type can't change the result. Anything else
+(`~k`, `k` in a concatenation, `a - k` for an unsigned `a` narrower than `k`) is an error
+that says to declare the local.
 
 The MUX uses the values the arms had at the `if`, which the join keeps (`env` and alias
 entries of that local), so a wire read later is not affected by assignments in between.

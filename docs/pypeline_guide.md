@@ -741,9 +741,12 @@ all the values need one type:
   `uint8_t` in one arm and a `uint16_t` in the other is a build error.
 - **A plain constant** takes the type of the other arms' values and has to fit in it.
 - **Only constants** (`k = 3 if c else 4`) make the smallest type that holds them all, here
-  `uint3_t`. Assigning a wider value to `k` afterwards is a build error. Expressions such
-  as `k << 4` or `k - 7` have the widths this type gives them, while native simulation
-  computes them with Python's unbounded integers: declare `k` to have both agree.
+  `uint3_t`. Assigning a wider value to `k` afterwards is a build error.
+
+When a constant is among the values, nothing you wrote gives the local a width. Operations
+on such constants alone are exact, as in Python: `k << 4` and `k - 7` lose no bits. Where
+the result would depend on the width, as in `~k`, the build stops and asks you to declare
+the local.
 
 Declaring the local before the statement (`result: int32_t` or `result: int32_t = x`, as
 above) sets its type yourself and lifts these rules. The build error says so. Native
