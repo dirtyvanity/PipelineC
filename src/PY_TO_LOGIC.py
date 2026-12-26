@@ -2227,7 +2227,9 @@ class _BranchJoin:
             elif id(join) not in seen:
                 seen.add(id(join))
                 stack.append((join, True))
-                stack.extend((v[1], False) for v in join.arms if v[0] == "join")
+                stack.extend(
+                    (v[1], False) for v in join.arms or () if v[0] == "join"
+                )
         return order
 
 
@@ -2245,7 +2247,11 @@ def _same_constant(a, b):
     if isinstance(a, dict):
         return list(a) == list(b) and all(_same_constant(a[k], b[k]) for k in a)
     try:
-        return bool(a == b)
+        # Two calls of one factory return functions that aren't ==
+        return bool(a == b) or (
+            callable(a)
+            and _pypeline_mod._name_identity(a) == _pypeline_mod._name_identity(b)
+        )
     except Exception:  # a value with no usable ==
         return False
 
@@ -2430,6 +2436,20 @@ class FuncElaborator:
         """The @sim_input/@sim_output function call_node calls, else None.
         Evaluates only the callee expression, never the call."""
         callee = self._try_eval_const(call_node.func)
+        if isinstance(call_node.func, ast.Name) and call_node.func.id in self.joins:
+            # A runtime `if` chose it: sim-only if each function it can be is
+            join = self.joins[call_node.func.id]
+            arms = [
+                arm
+                for part in join.in_order()
+                for arm in part.arms or ()
+                if arm[0] != "join"
+            ]
+            if arms and all(
+                kind == "const" and _sim_only_kind(value[0]) is not None
+                for kind, *value in arms
+            ):
+                callee = arms[0][1]
         return callee if _sim_only_kind(callee) is not None else None
 
     def _assign_target_is_wire(self, target):
@@ -2549,9 +2569,9 @@ class FuncElaborator:
             isinstance(sub, ast.Name)
             and isinstance(sub.ctx, ast.Load)
             and sub.id not in bound
-            and (_sanitize_vhdl_name(sub.id) in self.env or sub.id in self.joins)
+            and _sanitize_vhdl_name(sub.id) in self.env
             for sub in ast.walk(node)
-        )
+        ) or bool(self._joins_read_by(node))
 
     def _refs_bound_wire(self, node):
         """True if the expression reads a global wire whose module global holds
@@ -3162,13 +3182,12 @@ class FuncElaborator:
     # ── statements ───────────────────────────
 
     def _elab_stmt(self, stmt):
-        if isinstance(stmt, (ast.Return, ast.Expr)):
-            self._resolve_joins_read_by(stmt)
         if isinstance(stmt, ast.Assign):
             self._elab_assign(stmt)
         elif isinstance(stmt, ast.AnnAssign):
             self._elab_ann_assign(stmt)
         elif isinstance(stmt, ast.Return):
+            self._resolve_joins_read_by(stmt)
             self._elab_return(stmt)
         elif isinstance(stmt, ast.AugAssign):
             self._elab_aug_assign(stmt)
@@ -3183,16 +3202,15 @@ class FuncElaborator:
         elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
             pass  # docstring or bare string expression — skip
         elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            if self._sim_only_callee(stmt.value) is not None:
+                return  # no hardware, so its arguments aren't read either
+            self._resolve_joins_read_by(stmt)
             callee = self._try_eval_const(stmt.value.func)
             if callee is _pypeline_mod.INTRF_ASSIGN:
                 self._elab_INTRF_ASSIGN(stmt.value)
                 return
             self._reject_hook_call(callee, stmt.value)
-            if getattr(callee, "_is_sim_output", False):
-                pass  # @sim_output call — sim-only side effect, skip in hardware
-            elif getattr(callee, "_is_sim_input", False):
-                pass  # @sim_input call (direct-write or discarded-return form) — sim-only, skip in hardware
-            elif getattr(callee, "_is_sim_print", False):
+            if getattr(callee, "_is_sim_print", False):
                 self._elab_sim_print_stmt(stmt)
             elif getattr(callee, "_is_sim_assert", False):
                 self._elab_sim_assert_stmt(stmt)
@@ -3611,9 +3629,6 @@ class FuncElaborator:
                 ast.fix_missing_locations(synthetic_if)
                 self._elab_if(synthetic_if)
             return
-        self._resolve_joins_read_by(stmt)
-        for name in _names_of_ctx(stmt, ast.Store):
-            self.joins.pop(name, None)  # assigned whole: the old value is gone
         # x = some_sim_input_fn() / x = some_sim_output_fn() -- the whole RHS is
         # a bare call to a sim-only function. Checked before every path below
         # that const-evaluates the RHS (unpacking, the local-Name fold): those
@@ -3627,6 +3642,9 @@ class FuncElaborator:
                 if self._assign_target_is_wire(target):
                     return
                 self._raise_sim_only_local(sim_callee, target, stmt.value)
+        self._resolve_joins_read_by(stmt)
+        for name in _names_of_ctx(target, ast.Store):
+            self.joins.pop(name, None)  # assigned whole: the old value is gone
         # a, b = <rhs>  (including nested a, (b, c) = <rhs>) -- unpacking
         # assignment. Handled entirely separately from the single-target
         # paths below (_parse_ref_toks has no Tuple/List case).
@@ -4385,6 +4403,17 @@ class FuncElaborator:
         Used by _elab_for (the loop target, every iteration) and
         _elab_unpack_assign (a fully compile-time-constant unpack RHS)."""
         if isinstance(target, ast.Name):
+            hw_name = _sanitize_vhdl_name(target.id)
+            chain = self.logic.wire_aliases_over_time.get(hw_name)
+            if hw_name in self.env and chain and chain[0] in self._join_of_wire:
+                # Every read would find the hardware first, not this value
+                line = self._join_of_wire[chain[0]].node.lineno
+                raise ElaborationError(
+                    f"'{target.id}' in func '{self.func_name}' is a loop variable at "
+                    f"{self.src_file}:{target.lineno}, but the value that the runtime "
+                    f"`if` or `match` at {self.src_file}:{line} gave it was read "
+                    f"before, which made it hardware. Use another name for one of them."
+                )
             self.joins.pop(target.id, None)
             self.const_env[target.id] = value
             return
@@ -4784,33 +4813,45 @@ class FuncElaborator:
             return "const", const_env[name]
         return None
 
-    def _resolve_joins_read_by(self, node):
-        """Build the hardware of every local in self.joins that a statement or
-        expression reads. An arm of a ternary that a constant condition drops is
-        not read."""
+    def _joins_read_by(self, node):
+        """The names in self.joins whose value a statement or expression can use.
+        An arm of a ternary, or an operand of `and`/`or`, that a constant before
+        it drops is not read."""
         if not self.joins or self.joins.keys().isdisjoint(
             _names_of_ctx(node, ast.Load)
         ):
-            return
+            return set()
+        if isinstance(node, ast.Name):
+            return {node.id}
         if isinstance(node, ast.IfExp):
-            self._resolve_joins_read_by(node.test)
+            names = self._joins_read_by(node.test)
             cond_val = self._try_eval_const(node.test)
             for arm, dropped in ((node.body, False), (node.orelse, True)):
                 if cond_val is None or bool(cond_val) is not dropped:
-                    self._resolve_joins_read_by(arm)
-        elif isinstance(node, ast.Name):
-            self._resolve_join(node.id)
-        elif isinstance(
+                    names |= self._joins_read_by(arm)
+            return names
+        names = set()
+        if isinstance(node, ast.BoolOp):
+            for operand in node.values:
+                names |= self._joins_read_by(operand)
+                value = self._try_eval_const(operand)
+                if value is not None and bool(value) is isinstance(node.op, ast.Or):
+                    break
+            return names
+        for child in ast.iter_child_nodes(node):
+            names |= self._joins_read_by(child)
+        if isinstance(
             node,
             (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.Lambda),
         ):
-            bound = self._names_bound_inside(node)
-            for name in sorted(_names_of_ctx(node, ast.Load) - bound):
-                if name in self.joins:
-                    self._resolve_join(name)
-        else:
-            for child in ast.iter_child_nodes(node):
-                self._resolve_joins_read_by(child)
+            names -= self._names_bound_inside(node)
+        return names
+
+    def _resolve_joins_read_by(self, node):
+        """Build the hardware of every local in self.joins that a statement or
+        expression reads."""
+        for name in sorted(self._joins_read_by(node)):
+            self._resolve_join(name)
 
     def _join_error(self, join, what):
         return ElaborationError(f"'{join.name}' in func '{self.func_name}' {what}")

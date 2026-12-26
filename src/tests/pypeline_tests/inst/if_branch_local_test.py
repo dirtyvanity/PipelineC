@@ -16,7 +16,8 @@ functions that choose a value in each form:
   hardware and from constants), arrays of each, and an enum;
 - a tuple swap, a hardware loop index, an unrolled loop that keeps the last hit,
   and an augmented assignment;
-- a value read inside an arm and assigned again there.
+- a value read inside an arm and assigned again there;
+- a value and a string that a simulation-only call logs.
 
 Every choice is checked against a local declared before the `if`. Registered in
 native_vs_vhdl_sim (pypeline_sim_debug.py, --comb): native simulation and GHDL
@@ -36,6 +37,7 @@ from pypeline import (
     int9_t,
     sim_assert,
     sim_finish,
+    sim_output,
     sim_print,
     struct,
     uint1_t,
@@ -228,6 +230,19 @@ def choose_augmented(sel: uint1_t, a: uint8_t, b: uint8_t) -> uint8_t:
     return value ^ next_value
 
 
+@sim_output
+def log_choice(what, value):
+    pass
+
+
+@hw_func
+def choose_logged(sel: uint1_t, a: uint8_t, b: uint8_t) -> uint8_t:
+    what = "first" if sel else "other"
+    value = a if sel else b
+    log_choice(what, value)
+    return value
+
+
 @MAIN
 def top():
     count: Reg[uint4_t]
@@ -315,6 +330,7 @@ def top():
     swapped = choose_swap(c0, a, b)
     hit = last_hit(bits, values, 250)
     augmented = choose_augmented(c0, a, b)
+    logged = choose_logged(c0, a, b)
     state_ok: uint1_t = state == enum_want
 
     sim_print(
@@ -323,7 +339,7 @@ def top():
         f"signed={signed} bit={bit} pair={pair.x},{pair.y[0]},{pair.y[1]} "
         f"const_pair={const_pair.x},{const_pair.y[0]},{const_pair.y[1]} "
         f"element={element} pair_x={pair_x} state_ok={state_ok} swapped={swapped} "
-        f"hit={hit} augmented={augmented}",
+        f"hit={hit} augmented={augmented} logged={logged}",
         debug=True,
     )
     sim_assert(by_if == first, "if/else")
@@ -344,6 +360,7 @@ def top():
     sim_assert(swapped == swap_want, "tuple targets")
     sim_assert(hit == hit_want, "unrolled loop")
     sim_assert(augmented == augmented_want, "augmented assignment")
+    sim_assert(logged == first, "passed to a simulation-only call")
     if count == 15:
         sim_finish()
     count += 1

@@ -1105,14 +1105,16 @@ binds each of those names, and each one that was an elaboration-time constant be
 
 | After the arms | The name is |
 |---|---|
-| the same constant, by `_same_constant` (equal, and of the same type throughout) | still in `const_env` |
+| the same constant, by `_same_constant` (equal, and of the same type throughout, or functions of one identity) | still in `const_env` |
 | two values, or a value in one arm only | a `_BranchJoin` in `self.joins`, with no hardware yet |
 
 A join is resolved when a statement reads the name (`_resolve_joins_read_by`, before the
-statement elaborates) and dropped when one assigns it whole. Most of them are never read:
-a loop variable, an index each arm works out for itself, a string for a `sim_print`. These
-need not be values that hardware can hold, and building a mux for each would change the
-hardware of designs that work.
+statement elaborates) and dropped when one assigns it whole. The arguments of a
+simulation-only call, which has no hardware, are not read, and neither is what a
+constant drops: an arm of a ternary, or a later operand of `and` or `or`
+(`_joins_read_by`). Most of them are never read: a loop variable, an index each arm
+works out for itself, a string for a `sim_print`. These need not be values that hardware
+can hold, and building a mux for each would change the hardware of designs that work.
 
 `_resolve_join` builds one MUX per runtime `if` that chose the value, all of one C type:
 

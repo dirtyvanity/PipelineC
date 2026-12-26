@@ -1,12 +1,12 @@
 # pyright: reportInvalidTypeForm=none
 """What a local assigned inside a runtime `if` can't hold after it, and what
-stays an elaboration-time value (#411).
+stays an elaboration-time value or is not hardware at all (#411).
 
 if_branch_local_test.py and if_branch_const_test.py run the accepted forms in
 native simulation and GHDL. Here each rejected form is an ElaborationError that
 names the local and the `if`, where Python would hold a value that hardware
-can't, and the graph shows that a constant the arms agree on, and a local that
-nothing reads, build no mux.
+can't, and the graph shows that a constant the arms agree on, a local that
+nothing reads and one that only a simulation-only call reads build no mux.
 
 Registered in elab_introspect: the designs are written to a temp dir and parsed
 in process with PY_TO_LOGIC.PARSE_FILE, with no synthesis.
@@ -28,9 +28,44 @@ SYN.SYN_OUTPUT_DIRECTORY = os.path.join(TMP, "syn_out")
 
 PRELUDE = """\
 from typing import NamedTuple
-from pypeline import MAIN, make_uint_t, struct, uint1_t, uint8_t, uint16_t
+from pypeline import (
+    MAIN,
+    Input,
+    hw_func,
+    make_uint_t,
+    sim_input,
+    sim_output,
+    struct,
+    uint1_t,
+    uint8_t,
+    uint16_t,
+)
 
 TABLE = [10, 20, 30, 40]
+stimulus: Input[uint8_t]
+
+
+@sim_output
+def show(what, value=0):
+    pass
+
+
+@sim_output
+def show_other(what, value=0):
+    pass
+
+
+@sim_input
+def drive(what) -> uint8_t:
+    return 5
+
+
+def make_add(n):
+    @hw_func
+    def add(x: uint8_t) -> uint8_t:
+        return x + n
+
+    return add
 
 
 @struct
@@ -350,6 +385,96 @@ def test_read_in_one_arm_builds_one_mux():
         return out + value
     """
     assert sorted(muxes("read_in_arm", body)) == ["MUX_uint16_t", "MUX_uint8_t"]
+
+
+def test_simulation_only_calls_read_nothing():
+    # The hardware skips these calls, so their arguments can be anything
+    chosen = """
+        text = "one" if c else "other"
+        if c:
+            logged = a
+        if d:
+            either = a
+        else:
+            either = w
+        show(text, a)
+        show(what=text)
+        show(either)
+        if c:
+            show("a", logged)
+        drive(text)
+        stimulus = drive(text)
+        log = show if c else show_other
+        log(a)
+        return a
+    """
+    assert muxes("sim_only", chosen) == []
+
+
+def test_name_reused_in_a_comprehension():
+    # The comprehension has its own `i`
+    body = """
+        i = a if c else 5
+        firsts = [i for i in range(3)]
+        return i + firsts[1]
+    """
+    assert muxes("comprehension", body) == ["MUX_uint8_t"]
+
+
+def test_loop_variable_that_was_read():
+    check_error(
+        "loop_variable",
+        """
+        i = 1 if c else 2
+        total: uint16_t = i
+        for i in range(3):
+            total = total + i
+        return total
+        """,
+        "'i' in func 'top' is a loop variable at ",
+        f"loop_variable.py:{FIRST_LINE + 2}",
+        f"loop_variable.py:{FIRST_LINE} gave it was read before",
+        "Use another name",
+    )
+    # Not read before the loop: the choice is gone
+    unread = """
+        i = 1 if c else 2
+        total: uint16_t = a
+        for i in range(3):
+            total = total + i
+        return total
+    """
+    assert muxes("loop_variable_unread", unread) == []
+
+
+def test_operand_that_a_constant_drops():
+    dropped = """
+        text = "one" if c else "other"
+        value: uint8_t = a
+        if TABLE[0] == 0 and text == "one":
+            value = 3
+        if TABLE[0] == 10 or text == "one":
+            value = value + 1
+        return value if TABLE[0] == 10 else len(text)
+    """
+    assert muxes("dropped", dropped) == []
+
+
+def test_same_factory_function():
+    same = """
+        if c:
+            add = make_add(3)
+        else:
+            add = make_add(3)
+        return add(a)
+    """
+    assert muxes("same_function", same) == []
+    check_error(
+        "other_function",
+        same.replace("make_add(3)", "make_add(4)", 1),
+        "'add' in func 'top'",
+        "a Python function",
+    )
 
 
 def test_constant_condition_is_no_choice():

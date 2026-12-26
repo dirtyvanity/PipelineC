@@ -741,14 +741,18 @@ all the values need one type:
   `uint8_t` in one arm and a `uint16_t` in the other is a build error.
 - **A plain constant** takes the type of the other arms' values and has to fit in it.
 - **Only constants** (`k = 3 if c else 4`) make the smallest type that holds them all, here
-  `uint3_t`. Assigning a wider signal to `k` afterwards is a build error.
+  `uint3_t`. Assigning a wider value to `k` afterwards is a build error. Expressions such
+  as `k << 4` or `k - 7` have the widths this type gives them, while native simulation
+  computes them with Python's unbounded integers: declare `k` to have both agree.
 
 Declaring the local before the statement (`result: int32_t` or `result: int32_t = x`, as
 above) sets its type yourself and lifts these rules. The build error says so. Native
 simulation runs the statements as Python, so it doesn't report them.
 
 A constant that every arm agrees on stays a compile-time value, usable as a loop bound or
-an index into a Python list. One that depends on the condition is a signal.
+an index into a Python list. One that depends on the condition is a signal, also under a
+later `if` with the same condition: the build doesn't compare conditions. Once it is read,
+its name can't become a `for` loop's variable.
 
 #### `match` → `if`/`elif` chain
 
