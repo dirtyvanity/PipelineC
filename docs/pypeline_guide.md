@@ -750,6 +750,12 @@ whatever its width. Anything else can depend on the width (`k - 1`, `k << 2`, `a
 `~k`, `k[0]`, `k | 8`, printing it), so the build stops and asks you to declare the local.
 That goes for what you compute from it too, as in `(k + 1) << 2`.
 
+What only Python can compute needs a constant, so it can't use such a local either: `k // 2`,
+`k ** 2`, `k in (3, 4)`, `min(k, 9)`, `int(k)`, `TABLE[k]` on a Python list, `x[k]` as a bit
+position, or a type or function that `k` chooses (`make_uint_t(k)(x)`). Declaring the local
+doesn't help there. The build error names the local and the line, and says to write the
+operation in each branch, where the value is a constant.
+
 Declaring the local before the statement (`result: int32_t` or `result: int32_t = x`, as
 above) sets its type yourself and lifts these rules. The build error says so. Native
 simulation runs the statements as Python, so it doesn't report them.

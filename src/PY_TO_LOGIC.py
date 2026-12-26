@@ -4009,6 +4009,7 @@ class FuncElaborator:
                     f"{self.joins[name].node.lineno} assigns. A type can't depend "
                     f"on a run-time condition."
                 )
+        self._reject_untyped_constant(stmt.annotation, stmt.annotation, "a type")
         if stmt.value is not None:
             self._resolve_joins_read_by(stmt.value)
         self.joins.pop(stmt.target.id, None)
@@ -4063,6 +4064,9 @@ class FuncElaborator:
                     )
                 init_py_val = self._try_eval_const(stmt.value)
                 if init_py_val is None:
+                    self._reject_untyped_constant(
+                        stmt.value, stmt.value, "the initial value of a register"
+                    )
                     raise ElaborationError(
                         f"'{var_name}': Reg[T] initializer must be a compile-time constant",
                         stmt.value,
@@ -4500,6 +4504,9 @@ class FuncElaborator:
             self._resolve_joins_read_by(stmt.test)
             cond_val = self._try_eval_const(stmt.test)
             if cond_val is None:
+                self._reject_untyped_constant(
+                    stmt.test, stmt.test, "the condition of a `while` loop"
+                )
                 raise ElaborationError(
                     f"while loop condition cannot be evaluated at elaboration time "
                     f"(may reference hardware wires). "
@@ -5150,6 +5157,43 @@ class FuncElaborator:
                 f"in each branch, where the value is a constant."
             )
 
+    def _reject_untyped_operator(self, expr, op, operands, op_map):
+        """Raise if hardware has no such operator, or no such operand (a float, a
+        list), and an operand reads a local that a runtime `if` chose the value of.
+        With constants only, Python would have computed the result."""
+        python_only = {float, str, bytes, tuple, list, dict, set, range}
+        if type(op) not in op_map or any(
+            isinstance(operand, ast.Constant)
+            and not isinstance(operand.value, int)
+            or type(self._try_eval_const(operand)) in python_only
+            for operand in operands
+        ):
+            self._reject_untyped_constant(expr, expr, "each operand of this operator")
+
+    def _reject_untyped_argument(self, expr, func):
+        """Raise if an argument that reads a local that a runtime `if` chose the value
+        of goes to plain Python: a builtin, a class, or a parameter with no C type."""
+        args = [*expr.args, *(keyword.value for keyword in expr.keywords)]
+        if not (inspect.isbuiltin(func) or inspect.isclass(func)):
+            try:
+                bound = inspect.signature(func).bind(
+                    *expr.args,
+                    **{keyword.arg: keyword.value for keyword in expr.keywords},
+                )
+            except (TypeError, ValueError):
+                return  # the call itself is wrong, which has its own error
+            args = [
+                arg
+                for name, arg in bound.arguments.items()
+                if bound.signature.parameters[name].annotation
+                in (inspect.Parameter.empty, int, float, str)
+            ]
+        for arg in args:
+            if isinstance(arg, ast.AST):  # not the tuple of a `*args`
+                self._reject_untyped_constant(
+                    expr, arg, "each argument of a Python function"
+                )
+
     def _untyped_operands(self, expr, left, right):
         """The (wire, C type) operands of `+`, `&`, `|`, `^` or a comparison, elaborated
         by value, as the hardware should take them, and what native simulation holds
@@ -5427,10 +5471,23 @@ class FuncElaborator:
                     enum_info = self.parser_state.enum_info_dict.get(enum_ctype)
                     if enum_info and member_name in enum_info.id_to_int_val:
                         return self._enum_const_wire(enum_ctype, member_name, expr)
+            root = expr.value
+            if isinstance(expr, ast.Subscript) or not isinstance(root, ast.Name):
+                while isinstance(root, (ast.Subscript, ast.Attribute)):
+                    root = root.value
+                python_only = not isinstance(root, ast.Name)
+            else:  # an attribute of a local: `n.real` of a number, or a field
+                _, c_type = self.env.get(_sanitize_vhdl_name(root.id), (None, ""))
+                python_only = _ctype_is_int(c_type)
+            if python_only:
+                self._reject_untyped_constant(
+                    expr, expr, "what a Python expression reads"
+                )
             return self._elab_ref_read(expr)
         elif isinstance(expr, ast.IfExp):
             return self._elab_if_expr(expr)
         else:
+            self._reject_untyped_constant(expr, expr, "what a Python expression reads")
             raise NotImplementedError(f"Unsupported expr: {ast.dump(expr)}")
 
     def _elab_index(self, expr):
@@ -6085,6 +6142,15 @@ class FuncElaborator:
             false_wire, false_type = self._elab_expr(expr.orelse, by_value=True)
 
         if true_type != false_type:
+            names = self._untyped_names(expr.body, expr.orelse)
+            if names:
+                raise ElaborationError(
+                    f"The branches of '{ast.unparse(expr)}' in func '{self.func_name}' "
+                    f"({self.src_file}:{expr.lineno}) must have identical types, but "
+                    f"are a {true_type} and a {false_type}. A runtime `if` or `match` "
+                    f"assigned constants to {' and '.join(map(repr, names))}, so nobody "
+                    f"wrote its type. Cast each branch to the type it should have."
+                )
             raise ElaborationError(
                 "Ternary expression branches must have identical types: "
                 f"{true_type} vs {false_type}"
@@ -6127,6 +6193,7 @@ class FuncElaborator:
             ast.copy_location(is_zero, expr)
             ast.copy_location(is_zero.comparators[0], expr)
             return self._elab_expr(is_zero, by_value=True)
+        self._reject_untyped_operator(expr, expr.op, [expr.operand], UNARY_OP_MAP)
         op_name = UNARY_OP_MAP[type(expr.op)]
         operand_wire, typ = self._elab_expr(expr.operand)
 
@@ -6261,6 +6328,9 @@ class FuncElaborator:
         if isinstance(const_val, (int, bool)) and not isinstance(const_val, type):
             return self._elab_python_value(int(const_val), expr)
 
+        self._reject_untyped_operator(
+            expr, expr.op, [expr.left, expr.right], BIN_OP_MAP
+        )
         op_name = BIN_OP_MAP[type(expr.op)]
 
         # Shift ops: constant amount -> CONST_SL/SR_<n>_<type> built-in;
@@ -6413,6 +6483,9 @@ class FuncElaborator:
         return port_return, out_type
 
     def _elab_compare(self, expr):
+        self._reject_untyped_operator(
+            expr, expr.ops[0], [expr.left, expr.comparators[0]], BIN_OP_MAP
+        )
         op_name = BIN_OP_MAP[type(expr.ops[0])]
         (left_wire, l_type), (right_wire, r_type), untyped = self._untyped_operands(
             expr,
@@ -6660,11 +6733,15 @@ class FuncElaborator:
             # Factory bundles and callable metadata can hold peer hardware
             # functions. Resolve them like an indexed closure, using the live
             # callable's identity; _try_eval_const rejects hardware-local shadows.
+            self._reject_untyped_argument(expr, tag_probe)
             callee_name = getattr(tag_probe, "__name__", "call")
             callee_def = self._elaborate_live_func(callee_name, tag_probe)
         elif isinstance(expr.func, ast.Attribute):
             # Module-qualified call: pypeline_tests.abs_int32(a)
             if not isinstance(expr.func.value, ast.Name):
+                self._reject_untyped_constant(
+                    expr, expr.func, "the function that is called"
+                )
                 self._reject_missing_method(expr)
                 raise NotImplementedError(
                     f"Unsupported call form: {ast.dump(expr.func)}"
@@ -6673,6 +6750,9 @@ class FuncElaborator:
             attr_name = expr.func.attr
             base_obj = self.module_globals.get(base_name)
             if not isinstance(base_obj, _types.ModuleType):
+                self._reject_untyped_constant(
+                    expr, expr.func, "the function that is called"
+                )
                 self._reject_missing_method(expr)
                 raise NotImplementedError(
                     f"'{base_name}' is not a module in call '{base_name}.{attr_name}'"
@@ -6682,6 +6762,7 @@ class FuncElaborator:
                 raise NotImplementedError(
                     f"Call to unknown function '{base_name}.{attr_name}'"
                 )
+            self._reject_untyped_argument(expr, live_func)
             aliases = getattr(self.parser_state, "module_alias_to_actual", {})
             actual = aliases.get(base_name, base_name)
             callee_name = HW_FUNC_NAME(actual, attr_name)
@@ -6745,6 +6826,7 @@ class FuncElaborator:
                 # Not in table — check if it's a live callable (factory closure etc.)
                 live_func = self.module_globals.get(callee_name)
                 if live_func is not None and callable(live_func):
+                    self._reject_untyped_argument(expr, live_func)
                     callee_def = self._elaborate_live_func(callee_name, live_func)
                 elif hasattr(builtins, callee_name):
                     # A Python builtin (ord("A"), min(3, 4), len(CONST_LIST)):
@@ -6753,6 +6835,9 @@ class FuncElaborator:
                     val = self._try_eval_const(expr)
                     if isinstance(val, (int, bool)) and not isinstance(val, type):
                         return self._elab_python_value(val, expr)
+                    self._reject_untyped_constant(
+                        expr, expr, "each argument of a Python function"
+                    )
                     raise ElaborationError(
                         f"Python builtin '{callee_name}(...)' is only supported "
                         f"with compile-time constant arguments, where it folds "
@@ -6771,6 +6856,7 @@ class FuncElaborator:
             # subscript/expression callee has no useful name of its own --
             # _elaborate_live_func only uses this as call-site alias text,
             # never as a lookup key, so a generic fallback name is safe.
+            self._reject_untyped_argument(expr, tag_probe)
             callee_name = getattr(tag_probe, "__name__", "func")
             callee_def = self._elaborate_live_func(callee_name, tag_probe)
         elif isinstance(expr.func, ast.Name):
@@ -6780,6 +6866,9 @@ class FuncElaborator:
                 expr,
             )
         elif isinstance(expr.func, (ast.IfExp, ast.BoolOp)):
+            self._reject_untyped_constant(
+                expr, expr.func, "the function that is called"
+            )
             raise ElaborationError(
                 f"Unsupported call form: '{ast.unparse(expr.func)}' is not a function "
                 "known at elaboration time; choose between calls, not between "
@@ -6787,6 +6876,9 @@ class FuncElaborator:
                 expr,
             )
         else:
+            self._reject_untyped_constant(
+                expr, expr.func, "the function that is called"
+            )
             raise NotImplementedError(f"Unsupported call form: {ast.dump(expr.func)}")
         input_ports = []
         # Bind call arguments to the callee's input ports, mirroring Python:
@@ -8328,6 +8420,7 @@ class FuncElaborator:
                 return parent + (_sanitize_ref_tok(const_val),), key
             return parent + (slc,), key  # variable index: store raw AST expression
         else:
+            self._reject_untyped_constant(node, node, "what a Python expression reads")
             raise NotImplementedError(f"Cannot parse ref toks from: {ast.dump(node)}")
 
     def _temporal_sort_covering_wires(self, covering_wires, base_var):

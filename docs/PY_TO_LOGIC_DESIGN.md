@@ -1140,6 +1140,13 @@ what is known of its type (a ternary's arms, and the operands of `+`, `&`, `|`, 
 comparisons, in `_untyped_operands`). So a new use of an operand is an error until someone
 finds that it can't depend on the type and says so there.
 
+Some uses need an elaboration-time value, so a declaration wouldn't help: a bit position, a
+loop's iterable, a type, an operator that hardware doesn't have (`//`, `**`, `in`), a call
+of plain Python (`min(k, 9)`), the function that is called (`make_uint_t(k)(x)`). They
+worked while the elaborator kept the last arm's constant. Where each one is found not to be
+constant, `_reject_untyped_constant` raises an error that names the local and the line and
+says to write the operation in each branch.
+
 The MUX uses the values the arms had at the `if`, which the join keeps (`env` and alias
 entries of that local), so a wire read later is not affected by assignments in between.
 A read inside a later arm resolves the join for that arm only. `_join_of_wire` maps the

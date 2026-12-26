@@ -32,6 +32,7 @@ from typing import NamedTuple
 from pypeline import (
     MAIN,
     Input,
+    Reg,
     bit_dup,
     concat,
     hw_func,
@@ -64,6 +65,10 @@ def show_other(what, value=0):
 @sim_input
 def drive(what) -> uint8_t:
     return 5
+
+
+def half(v):
+    return v // 2
 
 
 def make_add(n):
@@ -340,6 +345,28 @@ def test_later_value_wider_than_the_constants():
         "is assigned a uint16_t, but it is a uint3_t",
         "'value: <type>'",
     )
+    # The arms of a ternary that reads it need one type
+    check_error(
+        "ternary_arm",
+        """
+        value = 3 if c else 4
+        out: uint16_t = (value if d else a) + 1
+        return out
+        """,
+        "The branches of 'value if d else a' in func 'top'",
+        f"ternary_arm.py:{FIRST_LINE + 1}",
+        "are a uint3_t and a uint8_t",
+        "assigned constants to 'value'",
+        "Cast each branch",
+    )
+    parse(
+        "ternary_arm_cast",
+        """
+        value = 3 if c else 4
+        out: uint16_t = (uint8_t(value) if d else a) + 1
+        return out
+        """,
+    )
     # A write to one of its bits asks for a type too
     check_error(
         "partial_write",
@@ -409,18 +436,68 @@ def test_operand_whose_type_nobody_wrote():
 
 
 def test_constant_that_a_condition_chooses():
-    chosen = "k = 0\nif c:\n    k = 3\nout: uint16_t = "
+    # Python computes these when every value is a constant, and hardware can't. Each one
+    # is right in the arm, so the error says to write it there.
+    chosen = "k = 4\nif c:\n    k = 8\nif c:\n    out = "
+    operand = "each operand of this operator"
+    argument = "each argument of a Python function"
+    callee = "the function that is called"
+    value = "what a Python expression reads"
     for expr, role in (
         ("a[k]", "a bit position"),
         ("a[k:0]", "a bit position"),
-        ("TABLE[k]", "an index into a Python value"),
+        ("TABLE[k // 4]", "an index into a Python value"),
         ("rotl(a, k)", "'n'"),
+        ("k // 2", operand),
+        ("a + k // 2", operand),
+        ("a // k", operand),
+        ("k ** 2", operand),
+        ("2 ** k", operand),
+        ("k @ k", operand),
+        ("+k", operand),
+        ("1 if k in (3, 4) else 0", operand),
+        ("1 if k not in (3, 4) else 0", operand),
+        ("1 if k is None else 0", operand),
+        ("1 if k is not None else 0", operand),
+        ("1 if k > 4.5 else 0", operand),
+        ("min(k, 9)", argument),
+        ("max(3, k)", argument),
+        ("int(k)", argument),
+        ("bool(k)", argument),
+        ("len(TABLE[k:])", argument),
+        ("sum([k, 1])", argument),
+        ("half(k)", argument),
+        ("half(v=k)", argument),
+        ("make_uint_t(k)(a)", callee),
+        ("make_add(k)(a)", callee),
+        ("[abs, make_add(3)][k // 8](a)", callee),
+        ("(make_add(k) if d else make_add(3))(a)", callee),
+        ("[k, 3][0]", value),
+        ("k.real", value),
+        ("k.bit_length()", callee),
+        ("(k + 1)[0]", value),
     ):
         check_error(
             "constant",
-            f"{chosen}{expr}\nreturn out",
+            f"out: uint16_t = 0\n{chosen}{expr}\nreturn out",
+            f"' in func 'top' ({os.path.join(TMP, 'constant.py')}:{FIRST_LINE + 5}): ",
             f"{role} must be a compile-time constant",
             "chooses the value of 'k'",
+            "Write the operation in each branch",
+        )
+    # A statement that needs a constant
+    for lines, line, role in (
+        ("n = k\nx: make_uint_t(n) = a", 4, "a type"),
+        ("r: Reg[uint8_t] = k", 3, "the initial value of a register"),
+        ("while k > 9:\n    out = 1", 3, "the condition of a `while` loop"),
+        ("for i in range(k):\n    out = i", 3, "what a loop iterates over"),
+        ("out //= k", 3, "each operand of this operator"),
+    ):
+        check_error(
+            "constant_statement",
+            f"out: uint16_t = 0\nk = 4 if c else 8\nm = k\n{lines}\nreturn out",
+            f"constant_statement.py:{FIRST_LINE + line}): {role} must be",
+            "chooses the value of '",
         )
 
 
