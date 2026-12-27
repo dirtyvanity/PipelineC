@@ -416,7 +416,7 @@ Two reads worth taking from the plot:
 | `quartus_timing_unit_test` | `unit` | Raw and normalized nodes, malformed records, worst same-clock selection in either order, separate crossing diagnostics, and one clock-group command per line in `clocks.sdc` |
 | `sweep_evidence_test` | `unit` | Concrete lock replay, cache identity, warnings, endpoint deduplication, MCP seeding, incomplete logs, complete, partial, legacy and failed-optional-query timing records, and the `--timing_console misses` text |
 | `timing_attribution_unit_test` | `unit` | Source and hierarchy aliases, state/output endpoints, concrete AUTO_PIPELINE boundaries, recursive interval graphs, barriers, reconvergent arrivals, verified cut surfaces, paths entering by a measured MUX's select, a register update through another MUX, opaque HDL at a path's ends but not between them, held-only and unrelated-state MUX rejection, unconnected-wrapper rejection, unpriced routes and scoped region advice |
-| `timing_feedback_test` | `elab_introspect` | What a report tells the designer, from made-up tool reports of one small design: every tool's name for a register gives the declared one, late paths grouped by register, what changed since the last build, multiplexers around a new register, logic that could run earlier, what stopped the cut advice, LUTs that Vivado moved, and `--fmax` changing only the tool's goal |
+| `timing_feedback_test` | `elab_introspect` | What a report tells the designer, from made-up tool reports of one small design: every tool's name for a register gives the declared one, late paths grouped by register, what changed since the last build (also from tools that call every clock `clk` or name no registers), multiplexers around a new register, logic that could run earlier, what stopped the cut advice, LUTs that Vivado moved, and `--fmax` changing only the tool's goal |
 | `timing_feedback_build_test` | `synth_open_tools` | The same feedback from three real iCE40 `--comb` builds: an edit whose new register doesn't cut the worst path, then `--fmax` with `--timing_compare` on the same VHDL; and the errors of both options |
 
 `sweep_evidence_test.py` exercises concrete lock replay across model refresh,
@@ -578,7 +578,9 @@ netlist) never supplies the winner's observation or its `fit_status`, and a
 provisional write says `build_complete: false`. When the retained
 implementation is itself over capacity, a met MAIN's final record is
 `met: false` (`device_over_capacity`), and `ADD_OVER_CAPACITY_FAILURES` puts
-it in the exit code's failure list.
+it in the exit code's failure list. The console line that names the kept build's
+timing report follows the same observation. It is silent for a build with one synthesis
+and with `--timing_console off`.
 
 `double_parse_file_test.py`'s source-freeze case edits design files between
 two parses of one run. The second parse sees the first-read bytes, and
@@ -727,6 +729,15 @@ an `int33_t` by a `uint5_t` (`narrow_right`), a `uint32_t` by a `uint8_t` of 40
 one's VHDL, and native simulation shifts the wide form by the amount's low bits. Each
 asserts Python's result, so each passes once both simulators agree with it. Tracked as
 [#443](issues_inventory.md#issue-443).
+
+**Known issue: a plain integer shifted left by a variable amount.**
+`constant_left_shift_design.py` (known_issues, needs GHDL; one registration per `-D FORM`,
+`constant_left_shift_<form>_known_issue`) prints `5 << amount` and `-4 << amount` (`literal`),
+and the same shift of a module constant, a factory's argument, a loop's index and an untyped
+local (`constant`). The hardware keeps only the integer's own bits, and native simulation
+keeps them all, so the comparison of the two fails. The amounts have the width that the
+shifter takes, so the build doesn't stop on #443. Tracked as
+[#480](issues_inventory.md#issue-480).
 
 **Known issue: a wire-only `@pipeline_latency` body.**
 `pipeline_latency_wire_body_design.py` (known_issues) declares `@pipeline_latency(1)`
@@ -1295,6 +1306,10 @@ The remaining global wire tests:
   (`join_same_name`), and a part with a computed name, `o.out_if[name]`, is refused
   (`by_name`). The design asserts that a word moves every cycle
   ([#470](issues_inventory.md#issue-470)).
+  `whole_port_argument_<form>_known_issue` (`known_issues`) passes a `Wire[if_t]` as a
+  port's argument: the half that the function returns is connected to nothing
+  (`unused_result`), and connected by hand, native simulation is right and GHDL rejects
+  the VHDL (`by_leaf`) ([#478](issues_inventory.md#issue-478)).
 - `nested_interface_wire_test` (`unit`, in process) checks that the `.wire_t` of an
   interface keeps both halves of a nested interface field and of an array of
   interfaces, that 2-D array fields (of interfaces and plain) keep their dimensions in
@@ -1446,7 +1461,7 @@ Clocks, async wires and global FIFOs across clocks
 | `async_fifo_elab_test` | `elab_introspect` | async realization: the `ClkCrossVarInfo`, the stubs' tags, the side MAINs and their clocks, `main_names`, the depth and `impl="builtin"`; `global_sync_fifo` across clocks, `global_async_fifo` on one clock and a module initializer across clocks rejected; crossing report rows |
 | `async_fifo_path_unit_test` | `unit` | the sweep's view of an async FIFO: paths inside its `clk_cross` instance go to the side MAIN of their clock, a path with one end on a net to the FIFO, a path out of it to the consumer; `GLOBAL_INST_MAINS`, `WHY_NOT_SLICEABLE` and `TIMING NOT MET` for the side MAINs; `VHDL.CLK_CROSS_USES_XPM` on Vivado, other tools and no tool |
 | `multi_clock_ghdl_test` | `multi_clock` (no synthesis) | the guide's Part IV design (`multi_clock_design.py`), `--comb --no_synth`: the crossing report, the top's clock ports and pin, and a two-clock GHDL testbench in which bytes cross the built-in async FIFO in order and the synchronized flag rises |
-| `multi_clock_open_tools_test` | `multi_clock` (open_tools) | `multi_clock_synth_design.py` on ECP5: `--comb` with a PASS line per clock; `multi_clock_design.py --comb`, whose pin clock nextpnr reports by the pin's name, still with a PASS line under `clk_125p0_eth_rx`; a sweep at `CRUNCH_MHZ=80` that cuts `crunch` and not the side MAINs; `multi_clock_fifo_timing_design.py`, whose read clock misses 900 MHz inside the FIFO, ending `TIMING NOT MET: global FIFO mon [...]` |
+| `multi_clock_open_tools_test` | `multi_clock` (open_tools) | `multi_clock_synth_design.py` on ECP5: `--comb` with a PASS line per clock; `multi_clock_design.py --comb`, whose pin clock nextpnr reports by the pin's name, still with a PASS line under `clk_125p0_eth_rx`; a sweep at `CRUNCH_MHZ=80` that cuts `crunch` and not the side MAINs; `multi_clock_fifo_timing_design.py`, whose read clock misses 900 MHz inside the FIFO, ending `TIMING NOT MET: global FIFO mon [...]`, while the timing report passes its other clock at 100 MHz |
 | `multi_clock_vivado_test` | `multi_clock` (Vivado) | the same design on the Arty's xc7a35ti: `xpm_fifo_async` at depth 16, the built-in FIFO with `FIFO_IMPL=builtin`, every clock and the asynchronous clock groups in `clocks.xdc`, a PASS line per clock |
 | `auto_goal_vivado_test` | `multi_clock` (Vivado) | AUTO objects at two clock goals, three sweeps at once: two factory calls of one AUTO_PIPELINE factory at 25 and 100 MHz, and the same in a comprehension, record one depth per goal in `built_hardware.json`, the faster one deeper, and their factory-time `.latency` reads match what was built; one AUTO_MULTI_CYCLE object under 50 and 100 MHz gets one count that meets both clocks |
 | `quartus_three_clock_groups_test` | `multi_clock` (Quartus) | three clocks and an async crossing on Cyclone V, `--comb`: a PASS line for each clock, so the crossing does not stand in for a clock's own path (the exit status alone would not show that) |
@@ -1480,6 +1495,7 @@ The global FIFO tests above also cover the generic instance code on its FIFO kin
 | `local_one_type_{fresh_struct,wider_value}_known_issue` | `known_issues` (needs GHDL) | Native simulation against GHDL, asserting the intended value: a struct declared again in an unrolled loop keeps the previous iteration's field in hardware; an unannotated local bound to a wider value keeps it in native simulation ([#425](issues_inventory.md#issue-425)) |
 | `local_one_type_errors_known_issue` | `known_issues` | In process: binding another struct type, or declaring a scalar or struct again with another type, gives no error naming the local and both types |
 | `compound_target_type_known_issue` | `known_issues` | In process: an array of another length, or a plain integer, written to an array or struct target (a local, an initializer, an element, a field, a `Reg`, a return value) gives no error naming the target and its type ([#359](issues_inventory.md#issue-359)) |
+| `separate_input_ports_<form>_known_issue` | `known_issues` | `**ins: ins_t`, for one input port per field of a struct: elaboration doesn't know the name (`elaborate`), and native simulation doesn't convert the values to the fields' types, checked against the same function with one struct argument (`convert`) ([#479](issues_inventory.md#issue-479)) |
 | `untyped_compound_store_test` | `native_sim`, `native_vs_vhdl_sim` (`_comb`) | Field, element, nested and `op=` stores through struct and array locals bound without an annotation (from a local, an element, a call or an unpacking), and through arrays that arrive by a later assignment, a `Reg`, an argument or a return, change only that local, at the width of the field or element (issue [#438](https://github.com/JulianKemmerer/PipelineC/issues/438)) |
 | `untyped_compound_store_forms_test` | `native_sim` | In process: row and element stores through an untyped local give a typed local's value or error, a slice store into a struct or array and a misspelled field raise, and a plain Python list or tuple keeps Python's semantics ([#438](https://github.com/JulianKemmerer/PipelineC/issues/438)) |
 | `invert_comparison_test` | `native_vs_vhdl_sim` (`_comb`) | `~` of an unannotated local bound to `==`, and of `==` (either operand order), `!=` and `<` directly, is a one-bit NOT, 1 or 0, in native simulation and GHDL, in a print, an `\|` and an `if` ([#444](issues_inventory.md#issue-444)) |

@@ -103,6 +103,7 @@ example to place the entry.
 | [#370](#issue-370) | Python | Factory calls that differ only inside a numpy array of over 1000 elements elaborate as one function | Yes |
 | [#369](#issue-369) | Python | A top-level function that folds a `.latency` constant can keep its pass-1 VHDL in pass 2 | Yes, in-process |
 | [#405](#issue-405) | Python | A low-index-first bit slice `x[0:7]` is built as `x[7:0]`, and native simulation raises | Yes, GHDL |
+| [#480](#issue-480) | Python | A plain integer shifted left by a variable amount (`5 << n`) keeps only its own bits in hardware, and native simulation keeps them all | Yes, native and GHDL |
 | [#385](#issue-385) | Python | `scope=` operator registrations are ignored on top-level functions and leak through shared callees | Yes, in process |
 | [#436](#issue-436) | Python | A `scope=` operator registration outlives its scope function and attaches to an unrelated function that reuses its address | Yes, in process |
 | [#460](#issue-460) | Python | A stateful function in a ternary arm or `and`/`or` operand that Python skips advances every cycle in hardware | Yes, GHDL |
@@ -111,6 +112,7 @@ example to place the entry.
 | [#416](#issue-416) | Python | A wire that only a simulation-only `@MAIN` reads gets no port, so synthesis drops the hardware that computes it; one that only such a `@MAIN` drives stops elaboration | Yes |
 | [#456](#issue-456) | Python | Two names of one scope that become one VHDL name are accepted: locals, struct fields or global wires equal once made legal VHDL (`x`, `x_`) merge into one, and struct fields or global wires that differ only in case give invalid VHDL | Yes, GHDL |
 | [#470](#issue-470) | Python | `INTRF_ASSIGN` with one part of a port, inside a hardware function, leaves an input's ready undriven when that input has the part's name; other forms stop the build | Yes, native and GHDL |
+| [#478](#issue-478) | Python | A whole interface wire passed as a port's argument is accepted and not connected, without a message; with the returned half connected by hand, the VHDL is invalid | Yes, native and GHDL |
 | [#475](#issue-475) | Python | A struct method that reads `context.clock`, used on two clocks, stops the build, or gives both clocks the first one's hardware when another method or a factory's function calls it | Yes, in the generated VHDL |
 | [#318](#issue-318) | Unknown | Vivado removes logic it treats as a timing loop | No, needs Vivado |
 | [#367](#issue-367) | C | An explicit cast that narrows a signed value gives the wrong result | Yes, GHDL |
@@ -164,6 +166,7 @@ example to place the entry.
 | [#372](#issue-372) | Python | `AUTO_PIPELINE(latency=N)` adds N cuts when `@pipeline_latency` calls already supply N cycles | Yes |
 | [#389](#issue-389) | Python | A path inside an imported helper is blamed on the function around it | Yes, in process |
 | [#459](#issue-459) | Python | `run_all.py`'s `pdw_tb` leaves a `pipelinec_output_*` folder in the directory it was started from | Yes |
+| [#479](#issue-479) | Python | A factory can't give its function a computed set of separate input ports, only one struct or array of them (feature request) | Yes, native and elaboration |
 | [#403](#issue-403) | C | The top level's `#pragma INST_ARRAY` connections come out in a hash-dependent order, so `top.vhd` changes between builds | Yes |
 
 ## Wrong hardware, or simulation disagrees with hardware
@@ -342,9 +345,35 @@ example to place the entry.
 
 - **Front ends:** Python. The C front end's `x(0, 7)` reverses the bits; StreamSoC's FFT `rev()` uses `v(0, 31)`.
 - **What happens:** the guide documents slices high index first (`x[7:0]`). `y: uint8_t = x[0:7]` is accepted anyway. The generated VHDL reads `x(7 downto 0)`, the bits in their original order, and native simulation stops with `ValueError: negative shift count`. Nothing says the form is unsupported. A slice assignment `x[0:7] = y` is built as `x[7:0] = y`, and native simulation raises the same error on it.
-- **Where to look:** `FuncElaborator._bit_bounds` in `src/PY_TO_LOGIC.py`, which `_try_elab_bit_slice` and `_try_elab_bit_slice_assign` share, swaps the bounds (`high, low = max(...), min(...)`). `SimVal.__getitem__` and `_sim_bit_store` in `src/pypeline.py` take `hi, lo` as written and compute a negative width. A fix either reverses the bits in both layers, as C does, or refuses low-first bounds in both.
+- **Where to look:** `FuncElaborator._bit_bounds` in `src/PY_TO_LOGIC.py`, which `_try_elab_bit_slice` and `_try_elab_bit_slice_assign` share, swaps the bounds (`high, low = max(...), min(...)`). `SimVal.__getitem__` and `_sim_bit_store` in `src/pypeline.py` take `hi, lo` as written and compute a negative width. The fix reverses the bits in both layers, as C does.
 - **Reproduce:** `python3 src/tests/pypeline_tests/run_all.py --category known_issues -t reversed_bit_slice_known_issue -j 1` (XFAIL while the bug is present; needs GHDL). `pypeline_sim_debug.py` runs `inst/reversed_bit_slice_design.py`, whose `sim_assert(y == 0x80)` also fails in GHDL.
 - **Workaround:** split into bits, reverse them and join: `bits: uint1_t[8] = uint_to_array_le(x, 1)`, then `rbits[k] = bits[7 - k]` in a `for k in range(8)` loop, then `array_to_uint_le(rbits)`. Native simulation and GHDL agree on it.
+
+### Issue #480
+
+**[A literal shifted left by a variable amount keeps only the literal's own bits in hardware, and native simulation doesn't show it](https://github.com/JulianKemmerer/PipelineC/issues/480)**
+
+- **Front end:** Python.
+- **Intended behavior:** the hardware's. The shift has the width of the integer on its left,
+  whatever the result is assigned to, so `5 << n` has 3 bits. A design that needs more casts
+  the integer, `uint16_t(5) << n`. Native simulation has to give the same.
+- **What happens** (on `f7f9cc7e`): for `m: uint16_t = 5 << n` with a `uint2_t` `n` from 0 to
+  3, native simulation gives 5, 10, 20 and 40, and GHDL gives 5, 2, 4 and 0. There is no error
+  and no warning. The same happens with a negative literal, and with any other plain Python
+  integer on the left: a module constant, a factory's argument, a loop's index, an untyped
+  local. A cast around the shift, `uint16_t(5 << n)`, doesn't help.
+- **`1 << n` is one bit wide,** so its result is 0 for every `n` but 0. With a one-bit `n` it
+  builds and does that. With a wider `n`, [#443](#issue-443) makes the VHDL invalid, so fixing
+  #443 alone turns that error into a 0 that native simulation doesn't show.
+- **Where to look:** `_infer_const_ctype` (`src/PY_TO_LOGIC.py`) gives the integer the
+  smallest type that holds it, as the guide says of
+  [literals](pypeline_guide.md#integer-types), and the shifter is made for that type. In native
+  simulation, `SimVal.__rlshift__` (`src/pypeline.py`) returns `int(o) << int(self)`, with no
+  width.
+- **Reproduce:** `run_all.py --category known_issues -k constant_left_shift -j 2` (XFAIL while
+  the bug is present; needs GHDL), one registration per form.
+- **Workaround:** give the integer the type of the result, and the amount the width that #443
+  needs: `uint16_t(5) << uint4_t(n)`.
 
 ### Issue #385
 
@@ -613,6 +642,36 @@ example to place the entry.
   `o.a_if = pair_if.a_if`. With a computed name, `o.out_if[name] = in_if[name]` and
   `o.in_if[name] = out_if[name]`.
 
+### Issue #478
+
+**[A whole interface wire passed as a port's argument isn't connected, and nothing says so](https://github.com/JulianKemmerer/PipelineC/issues/478)**
+
+- **Front end:** Python.
+- **Intended behavior:** the call connects both halves of the port, as `INTRF_ASSIGN` does
+  for a port of a global `Inst`. A part of a wire (`bus_if.write_if`), an array of
+  interfaces, and a port with parts in both directions work in the same way.
+- **What happens** (on `613accad`): with `a_if: Wire[chan_if_t]`, a call
+  `relay(in_if=a_if, out_if=b_if)` passes a value that holds both halves where the port
+  takes one.
+  - With the result unused, no word moves, in native simulation and in GHDL. There is no
+    error and no warning.
+  - With the returned halves connected leaf by leaf (`a_if.ready = r.in_if.ready`), native
+    simulation is right. The VHDL maps the whole wire's record to the half's port, and
+    GHDL rejects it: `can't associate "relay_..._in_if" with port "in_if"`.
+- **Where to look:** neither engine compares a struct argument's type with its port's.
+  `FuncElaborator._elab_call` (`src/PY_TO_LOGIC.py`) gives the port wire the argument's
+  type, except between integers. In native simulation (`_sim_type_wrap` in
+  `src/pypeline.py`), the function reads the fields it needs, which the whole wire has.
+  The fix takes the port's half from the wire, and connects the returned half to it as
+  `INTRF_ASSIGN` does. The scan for the wires a function writes has to count that half
+  as a write by the caller.
+- **Reproduce:** `run_all.py --category known_issues -k whole_port_argument -j 2` (XFAIL
+  while the bug is present), one registration per form.
+- **Workaround:** pass each half built in the call, and connect the returned halves:
+  `r = relay(in_if=chan_if_t.fwd_t(stream=a_if.stream), ...)`, then
+  `a_if.ready = r.in_if.ready`. Or declare a global instance, `relay0: Inst[relay]`, and
+  join it with `INTRF_ASSIGN`.
+
 ### Issue #475
 
 **[A struct method that reads `context.clock` can't be used from two clock domains](https://github.com/JulianKemmerer/PipelineC/issues/475)**
@@ -745,6 +804,12 @@ example to place the entry.
   for that form. `_build_reg_sim_func` collects declarations from the
   function's outer statement list. Declare the register or feedback there,
   with the use still conditional.
+- **A register declared in a loop is to be an error,** in both engines. An unrolled loop
+  reaches the same declaration again, so it can only name one register. A design that needs
+  several uses an array, or a struct whose fields a factory adds or leaves out. Today
+  native simulation raises `UnboundLocalError`, and in GHDL each iteration starts again from
+  the stored value. A register declared twice with no loop builds too, and the two
+  simulators disagree on it.
 - **A local's type is missed the same way** when the type's name is bound inside a
   compile-time `if` (`t = make_uint_t(W)`) or by an unrolled loop (`for t in TYPES:`). In
   native simulation `word: t = x` then silently keeps the bits that `t` drops (a `uint4_t`
@@ -1242,6 +1307,8 @@ example to place the entry.
   `wide_right` and `narrow_left` (`inst/variable_shift_amount_width_design.py` with
   `-D FORM=`; XFAIL while the bug is present; need GHDL). `wide_right` also fails
   natively, on the design's assertion of the shifted-out value.
+- **Fix with it:** [#480](#issue-480). The error of this issue is what stops most shifts of a
+  plain integer, such as `1 << n`, which would otherwise build and give 0.
 - **Workaround:** give the amount the port's width (`amount: uint6_t = n` for a 33-bit
   value), and clamp a wider amount by hand first.
 
@@ -1700,6 +1767,30 @@ example to place the entry.
   (XFAIL while a `native_sim` registration runs `pypelinec` with no output folder; it
   lists them without running them).
 - **Workaround:** delete the folders.
+
+### Issue #479
+
+**[A factory can't give its function a computed set of separate input ports](https://github.com/JulianKemmerer/PipelineC/issues/479)**
+
+- **Front end:** Python.
+- **Intended behavior:** the workaround below is how library code is written, and no design is
+  blocked. An unpacking operation can come later that makes each field of a struct argument an
+  input port of its own. Its spelling is open: `**ins: ins_t` is short, but in standard
+  Python typing it says that every extra argument is an `ins_t`. A keyword that only
+  Pypeline has isn't wanted.
+- **What happens** (on `613accad`), with `def add_all(**ins: ins_t)`:
+  - Elaboration stops at `ins[name]` with `Unknown reference base 'ins' in func 'add_all'`.
+  - Native simulation runs the function as plain Python, without converting the arguments to
+    the types of the fields: 260 stays 260 where the field is a `uint8_t`.
+- **Where to look:** `_sim_type_wrap` (`src/pypeline.py`) converts only the arguments that the
+  signature names. `FuncElaborator._setup_inputs` (`src/PY_TO_LOGIC.py`) makes an input port
+  for each of those, and doesn't look at a `**` argument, which would have to be refused until
+  it is supported.
+- **Reproduce:** `run_all.py --category known_issues -k separate_input_ports -j 2` (XFAIL until
+  it is supported), one registration for elaboration and one for native simulation.
+- **Workaround:** vary the types, as for outputs. Named inputs of any types are the fields of one
+  struct argument, `add_all(ins_t(cpu=n, gpu=10))`. Numbered inputs of one type are one array
+  argument, with its length from a parameter. Structs and arrays nest.
 
 ### Issue #403
 

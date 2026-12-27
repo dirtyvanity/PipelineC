@@ -557,6 +557,25 @@ def get_tests() -> list:
                 requires=["ghdl"],
             )
         )
+    # Issue #480. A plain Python integer shifted left by a variable amount has
+    # the smallest type that holds it in hardware, so the bits that move past
+    # it are lost, and native simulation keeps them. The amounts have the width
+    # the shifter takes, so issue #443 doesn't stop the build. Needs GHDL.
+    for form in ("literal", "constant"):
+        tests.append(
+            Test(
+                name=f"constant_left_shift_{form}_known_issue",
+                category="known_issues",
+                cmd=[
+                    PYPELINE_SIM_DEBUG,
+                    INST_DIR / "constant_left_shift_design.py",
+                    "--sim", "--comb", "--run", "all", "-D", f"FORM={form}",
+                ],
+                needs_out_dir=True,
+                expect_fail=True,
+                requires=["ghdl"],
+            )
+        )
     # `==` on an @enum member, a struct or an array is that Python type's own
     # and returns a bool in native simulation, so `~` of such a comparison is
     # -1 or -2 instead of a one-bit NOT: true in an `if`. The native/GHDL
@@ -815,6 +834,31 @@ def get_tests() -> list:
                 expect_fail=True,
             )
         )
+    # A global wire of a whole interface as a port's argument: the call takes it,
+    # and nothing connects the half that comes back (unused_result). With that half
+    # connected by hand, native simulation is right and the VHDL is invalid
+    # (by_leaf, which needs GHDL). Issue #478.
+    for form, sim_args in (("unused_result", []), ("by_leaf", ["--cocotb", "--ghdl"])):
+        tests.append(
+            Test(
+                name=f"whole_port_argument_{form}_known_issue",
+                category="known_issues",
+                cmd=[
+                    PYPELINEC,
+                    INST_DIR / "whole_port_argument_design.py",
+                    "--sim",
+                    "--comb",
+                    *sim_args,
+                    "--run",
+                    "all",
+                    "-D",
+                    f"FORM={form}",
+                ],
+                needs_out_dir=True,
+                expect_fail=True,
+                requires=["ghdl"] if sim_args else [],
+            )
+        )
     # Issue #146's other Pypeline forms: native sim misses a register declared
     # inside a compile-time `if`, and the type of a local whose type name is
     # bound there or by an unrolled loop. The hardware is right.
@@ -1023,6 +1067,28 @@ def get_tests() -> list:
             expect_fail=True,
         )
     )
+    # Issue #479. `**ins: ins_t`, for one input port per field of a struct:
+    # elaboration doesn't know the name (elaborate), and native sim runs it as
+    # plain Python, without converting the values to their types (convert).
+    for form, args in (
+        ("elaborate", ["--comb", "--no_synth"]),
+        ("convert", ["--sim", "--comb", "--run", "all"]),
+    ):
+        tests.append(
+            Test(
+                name=f"separate_input_ports_{form}_known_issue",
+                category="known_issues",
+                cmd=[
+                    PYPELINEC,
+                    INST_DIR / "separate_input_ports_design.py",
+                    *args,
+                    "-D",
+                    f"FORM={form}",
+                ],
+                needs_out_dir=True,
+                expect_fail=True,
+            )
+        )
     return tests
 
 
