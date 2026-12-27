@@ -1140,6 +1140,17 @@ what is known of its type (a ternary's arms, and the operands of `+`, `&`, `|`, 
 comparisons, in `_untyped_operands`). So a new use of an operand is an error until someone
 finds that it can't depend on the type and says so there.
 
+An argument is converted only if native simulation converts it too, which
+`_sim_type_wrap` does for a function marked as hardware. A function without the mark runs
+there as plain Python, on whatever the local holds, and its result isn't converted either.
+So `_reject_untyped_arguments` refuses every callee but a marked one whose signature has
+only C types, and `_reject_unmarked_callee` refuses one that calls an unmarked function at
+any depth (`Logic.pypeline_unmarked_callee`). Both look at `_if_locals`: the locals a
+runtime `if` chose the value of, whatever their type, and those first assigned from one.
+On a constant, the elaborator called such a function as native simulation does, so making
+the argument hardware would otherwise change a right result into a wrong one. A bool or
+an `IntEnum`, which `_sim_cast_call_arg` leaves alone, is refused as well (`_BOOL`).
+
 Some uses need an elaboration-time value, so a declaration wouldn't help: a bit position, a
 loop's iterable, a type, an operator that hardware doesn't have (`//`, `**`, `in`), a call
 of plain Python (`min(k, 9)`), the function that is called (`make_uint_t(k)(x)`). They

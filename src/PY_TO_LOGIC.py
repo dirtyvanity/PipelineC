@@ -2193,6 +2193,29 @@ def _const_target_names(target):
 _TYPED = frozenset({"typed"})  # a value of the hardware's type
 _PLAIN = frozenset({"plain"})  # a Python int or bool
 _OTHER_TYPE = frozenset({"other"})  # a value of a type that isn't the hardware's
+# Added to _PLAIN: it may be a bool, or another subclass of int, which native simulation
+# doesn't convert to the type of a parameter
+_BOOL = frozenset({"bool"})
+
+
+_HS_FUNCS = (
+    _pypeline_mod.hs_xfer,
+    _pypeline_mod.hs_stall,
+    _pypeline_mod.hs_waiting,
+    _pypeline_mod.hs_idle,
+)
+
+
+def _has_python_wrapper(func):
+    """True if func is a function around another that pypeline's own decorators didn't
+    make. Hardware is built from the innermost one, so it lacks what func adds, and
+    functools.wraps copies the @hw_func mark to func."""
+    while hasattr(func, "__wrapped__"):
+        code = getattr(func, "__code__", None)
+        if code is None or code.co_filename != _pypeline_mod.__file__:
+            return True
+        func = func.__wrapped__
+    return False
 
 
 def _is_library_operator(impl):
@@ -2387,6 +2410,11 @@ class FuncElaborator:
         self._untyped_locals = {}
         # The same for the wires of expressions that read one, _TYPED left out
         self._untyped_wires = {}
+        # VHDL-safe names of the locals whose value a runtime `if` chose with no type
+        # written for them, and of those first assigned something computed from one
+        self._if_locals = set()
+        # The call _elab_call is building if it passes one: (ast.Call, argument)
+        self._if_local_call = None
         self._outer_expr = None  # the expression _elab_expr is elaborating, for errors
         # loop_instance_prefix: prepended to every submodule instance name so that
         # instances emitted inside unrolled loop iterations are uniquely named.
@@ -3677,6 +3705,10 @@ class FuncElaborator:
         self._resolve_joins_read_by(stmt)
         for name in _names_of_ctx(target, ast.Store):
             self.joins.pop(name, None)  # assigned whole: the old value is gone
+        if isinstance(target, ast.Name) and self._if_locals_in(stmt.value):
+            hw_name = _sanitize_vhdl_name(target.id)
+            if hw_name not in self.env:
+                self._if_locals.add(hw_name)
         # a, b = <rhs>  (including nested a, (b, c) = <rhs>) -- unpacking
         # assignment. Handled entirely separately from the single-target
         # paths below (_parse_ref_toks has no Tuple/List case).
@@ -4013,6 +4045,7 @@ class FuncElaborator:
         if stmt.value is not None:
             self._resolve_joins_read_by(stmt.value)
         self.joins.pop(stmt.target.id, None)
+        self._if_locals.discard(_sanitize_vhdl_name(stmt.target.id))
         # `x: T = sim_fn()` -- an annotated target is always a local (Wire/Input/
         # Output annotations are rejected inside functions), never a wire.
         if isinstance(stmt.value, ast.Call):
@@ -4939,6 +4972,7 @@ class FuncElaborator:
         self.env[hw_name] = (wire, c_type)
         self.logic.wire_aliases_over_time[hw_name] = [wire]
         del self.joins[name]
+        self._if_locals.add(hw_name)
         if untyped != _TYPED:
             self._untyped_locals = {**self._untyped_locals, hw_name: untyped}
 
@@ -4957,7 +4991,7 @@ class FuncElaborator:
                     c_type = self._constant_ctype(join, value[1])
                     if c_type is None:
                         plain.append(int(value[1]))
-                        kind |= _PLAIN
+                        kind |= self._plain_kind(value[1])
                     else:
                         typed.setdefault(c_type, part.node.lineno)
                         kind |= _TYPED
@@ -5092,7 +5126,7 @@ class FuncElaborator:
                 f"before the `if` with the type it should have: '{name}: <type>'."
             )
         kind = self._untyped_kind(stmt.value, rhs_wire)
-        if rhs_type != c_type and not kind <= _PLAIN:
+        if rhs_type != c_type and not kind <= _PLAIN | _BOOL:
             kind = _OTHER_TYPE
         self._untyped_locals = {**self._untyped_locals, hw_name: kind}
 
@@ -5101,13 +5135,19 @@ class FuncElaborator:
         value = self._try_eval_const(expr)
         return isinstance(value, (int, bool)) and getattr(value, "_ctype", None) is None
 
+    def _plain_kind(self, value):
+        """What native simulation holds for an int or bool without a C type."""
+        return _PLAIN if type(value) is int else _PLAIN | _BOOL
+
     def _untyped_kind(self, expr, wire):
         """What native simulation holds for expr, elaborated to wire (see _TYPED)."""
         if isinstance(expr, ast.Name):
             kind = self._untyped_locals.get(_sanitize_vhdl_name(expr.id), _TYPED)
         else:
             kind = self._untyped_wires.get(wire, _TYPED)
-        return _PLAIN if kind == _TYPED and self._is_plain_constant(expr) else kind
+        if kind == _TYPED and self._is_plain_constant(expr):
+            return self._plain_kind(self._try_eval_const(expr))
+        return kind
 
     def _untyped_names(self, *exprs):
         """The locals in exprs whose type nobody wrote, sorted."""
@@ -5147,7 +5187,13 @@ class FuncElaborator:
     def _reject_untyped_constant(self, expr, operand, what):
         """Raise if operand, which must be a constant, reads a local that a runtime
         `if` chose the value of. what names the operand's role in the message."""
-        names = self._untyped_names(operand)
+        if self._untyped_names(operand):
+            self._reject_if_constant(expr, operand, what)
+
+    def _reject_if_constant(self, expr, operand, what):
+        """_reject_untyped_constant for a local in _if_locals, whose type may be
+        known."""
+        names = self._untyped_names(operand) or self._if_locals_in(operand)
         if names:
             raise ElaborationError(
                 f"'{ast.unparse(expr)}' in func '{self.func_name}' ({self.src_file}:"
@@ -5170,29 +5216,142 @@ class FuncElaborator:
         ):
             self._reject_untyped_constant(expr, expr, "each operand of this operator")
 
-    def _reject_untyped_argument(self, expr, func):
-        """Raise if an argument that reads a local that a runtime `if` chose the value
-        of goes to plain Python: a builtin, a class, or a parameter with no C type."""
+    def _reject_untyped_arguments(self, expr, func, is_method=False):
+        """Raise if a call passes a local that a runtime `if` chose the value of to a
+        function for which native simulation doesn't do what hardware does: convert
+        the argument to the parameter's type.
+
+        Only a function marked as hardware (is_hw_func: @hw_func, @MAIN, @wires, a
+        struct's method, ...) converts, and only to a C type. Everything else runs as
+        plain Python, on the plain Python int that the local holds there: a function
+        without the mark, whatever its annotations say, a builtin or a class. func is
+        the live callee; a method's receiver isn't in expr.args. See also
+        _reject_unmarked_callee."""
         args = [*expr.args, *(keyword.value for keyword in expr.keywords)]
-        if not (inspect.isbuiltin(func) or inspect.isclass(func)):
-            try:
-                bound = inspect.signature(func).bind(
-                    *expr.args,
-                    **{keyword.arg: keyword.value for keyword in expr.keywords},
+        args = [arg for arg in args if self._if_locals_in(arg)]
+        if not args or not callable(func):
+            return
+        self._if_local_call = (expr, args[0])
+        if getattr(func, "_is_auto_pipeline_pragma", False) or getattr(
+            func, "_is_auto_fsm_pragma", False
+        ):
+            func = func.func
+        if not self._is_hardware_call(expr, func, is_method):
+            self._reject_if_constant(
+                expr, args[0], "each argument of a Python function"
+            )
+        self._note_callee(expr, func, ast.unparse(expr.func))
+
+    def _reject_unbuildable_callee(self, func, error):
+        """After error, which elaborating func raised: say so if the call passes a
+        local in _if_locals. With a constant, Python would have computed the result."""
+        if self._if_local_call is None:
+            return
+        expr, arg = self._if_local_call
+        reason = error.args[0] if isinstance(error, ElaborationError) else repr(error)
+        try:
+            self._reject_if_constant(
+                expr,
+                arg,
+                f"hardware can't be built for '{getattr(func, '__name__', func)}' "
+                f"({reason}), so its argument",
+            )
+        except ElaborationError as clearer:
+            raise clearer from error
+
+    def _is_hardware_call(self, expr, func, is_method):
+        """True if hardware can be built for a call of func, from the types in its
+        signature: each a C type. So not for a builtin, a class, or a bound method of
+        a Python object."""
+        source = inspect.unwrap(func)
+        if (
+            not inspect.isfunction(source)
+            or inspect.ismethod(func)
+            or _has_python_wrapper(func)
+            or any(isinstance(arg, ast.Starred) for arg in expr.args)
+            or any(keyword.arg is None for keyword in expr.keywords)
+        ):
+            return False
+        try:
+            annotations = _pypeline_mod.resolve_signature_annotations(source)
+        except _pypeline_mod.QuotedTypeError:
+            return False
+        returned = annotations.get("return")
+        parameters = list(inspect.signature(source).parameters.values())
+        return (returned is None or self._is_pypeline_type(returned)) and all(
+            parameter.kind == parameter.POSITIONAL_OR_KEYWORD
+            and self._is_pypeline_type(annotations.get(parameter.name))
+            for parameter in parameters[1 if is_method else 0 :]
+        )
+
+    def _is_built_in_hardware(self, func):
+        """True if _elab_call builds a call of func itself, not from its source."""
+        return isinstance(func, ast.Name) and (
+            func.id == "strlen"
+            or func.id in _BIT_MANIP_FUNC_NAMES
+            or self.module_globals.get(func.id) in _HS_FUNCS
+        )
+
+    def _if_locals_in(self, expr):
+        """The locals in expr that are in _if_locals, sorted."""
+        if not self._if_locals:
+            return []
+        return sorted(
+            name
+            for name in _names_of_ctx(expr, ast.Load)
+            if _sanitize_vhdl_name(name) in self._if_locals
+        )
+
+    def _note_callee(self, expr, func, name):
+        """If native simulation runs func, which expr calls, as plain Python, note it
+        for the callers of this function, and raise if expr reads a local in
+        _if_locals."""
+        if _pypeline_mod.is_hw_func(func):
+            return
+        name = getattr(func, "__name__", name)
+        self.logic.pypeline_unmarked_callee = name
+        if self._if_locals_in(expr):
+            raise self._unmarked_function_error(expr, expr, repr(name), name)
+
+    def _reject_unmarked_callee(self, expr, callee_name, callee_def, receiver):
+        """Raise if a call passes a local in _if_locals to a function that calls, at
+        any depth, one that native simulation runs as plain Python."""
+        args = [*expr.args, *(keyword.value for keyword in expr.keywords)]
+        if receiver is not None:
+            args.append(receiver)
+        args = [arg for arg in args if self._if_locals_in(arg)]
+        stack = [callee_def] if args else []
+        seen = set()
+        while stack:
+            logic = stack.pop()
+            if logic is None or logic.func_name in seen:
+                continue
+            seen.add(logic.func_name)
+            unmarked = getattr(logic, "pypeline_unmarked_callee", None)
+            if unmarked is not None:
+                raise self._unmarked_function_error(
+                    expr,
+                    args[0],
+                    f"'{callee_name}', which calls '{unmarked}'",
+                    unmarked,
                 )
-            except (TypeError, ValueError):
-                return  # the call itself is wrong, which has its own error
-            args = [
-                arg
-                for name, arg in bound.arguments.items()
-                if bound.signature.parameters[name].annotation
-                in (inspect.Parameter.empty, int, float, str)
-            ]
-        for arg in args:
-            if isinstance(arg, ast.AST):  # not the tuple of a `*args`
-                self._reject_untyped_constant(
-                    expr, arg, "each argument of a Python function"
-                )
+            stack.extend(
+                self.parser_state.FuncLogicLookupTable.get(name)
+                for name in logic.submodule_instances.values()
+            )
+
+    def _unmarked_function_error(self, expr, arg, callee, unmarked):
+        """The error for a local in _if_locals passed to callee, where native
+        simulation runs the function unmarked as plain Python."""
+        names = " and ".join(repr(name) for name in self._if_locals_in(arg))
+        return ElaborationError(
+            f"'{ast.unparse(expr)}' in func '{self.func_name}' ({self.src_file}:"
+            f"{expr.lineno}) passes a value that a runtime `if` or `match` chooses, "
+            f"through {names}, to {callee}. '{unmarked}' isn't marked with @hw_func, "
+            f"so native simulation doesn't convert its arguments and result to their "
+            f"types, as hardware does, and the results could differ. Mark "
+            f"'{unmarked}' with @hw_func."
+        )
 
     def _untyped_operands(self, expr, left, right):
         """The (wire, C type) operands of `+`, `&`, `|`, `^` or a comparison, elaborated
@@ -5214,9 +5373,11 @@ class FuncElaborator:
             return left, right, _TYPED
         if not (_ctype_is_int(l_type) and _ctype_is_int(r_type)):
             raise self._untyped_error(expr, expr)
+        both_bool = _BOOL if _BOOL <= l_kind & r_kind else frozenset()
+        l_kind, r_kind = l_kind - _BOOL, r_kind - _BOOL
         both_plain = l_kind == r_kind == _PLAIN
         if isinstance(expr, ast.Compare):
-            return left, right, _PLAIN if both_plain else _TYPED | _PLAIN
+            return left, right, _BOOL | (_PLAIN if both_plain else _TYPED | _PLAIN)
         kind = _PLAIN if both_plain else _OTHER_TYPE | _PLAIN
         if isinstance(expr.op, ast.Add):
             return left, right, kind
@@ -5234,7 +5395,7 @@ class FuncElaborator:
             ):
                 raise self._untyped_error(expr, expr)
             kind = _PLAIN if both_plain else _TYPED | _PLAIN
-        return (left[0], c_type), (right[0], c_type), kind
+        return (left[0], c_type), (right[0], c_type), kind | both_bool
 
     def _elab_match(self, stmt):
         """Evaluate the subject once, then elaborate the first matching case."""
@@ -6319,7 +6480,11 @@ class FuncElaborator:
                 synth.lineno = expr.values[0].lineno
                 synth.col_offset = expr.values[0].col_offset
             ast.fix_missing_locations(synth)
-        return self._elab_expr(synth, by_value=True)
+        wire, c_type = self._elab_expr(synth, by_value=True)
+        if self._reads_untyped(synth, wire):
+            # Python's `and` and `or` return an operand, which may be a bool
+            self._untyped_wires[wire] |= _BOOL
+        return wire, c_type
 
     def _elab_binop(self, expr):
         # If all operands are elaboration-time constants (e.g. n_bits - 1 - i where
@@ -6665,6 +6830,14 @@ class FuncElaborator:
                 "INTRF_ASSIGN() must be called as a standalone statement (it has no return value)",
                 expr,
             )
+        self._if_local_call = None
+        if not (
+            (self._is_cast_call(expr) and self._is_pypeline_type(tag_probe))
+            or self._is_built_in_hardware(expr.func)
+        ):
+            self._reject_untyped_arguments(
+                expr, method_callable or tag_probe, method_callable is not None
+            )
         if (
             method_callable is not None
             and hasattr(method_owner, "_pypeline_uint_converter")
@@ -6733,7 +6906,6 @@ class FuncElaborator:
             # Factory bundles and callable metadata can hold peer hardware
             # functions. Resolve them like an indexed closure, using the live
             # callable's identity; _try_eval_const rejects hardware-local shadows.
-            self._reject_untyped_argument(expr, tag_probe)
             callee_name = getattr(tag_probe, "__name__", "call")
             callee_def = self._elaborate_live_func(callee_name, tag_probe)
         elif isinstance(expr.func, ast.Attribute):
@@ -6762,7 +6934,6 @@ class FuncElaborator:
                 raise NotImplementedError(
                     f"Call to unknown function '{base_name}.{attr_name}'"
                 )
-            self._reject_untyped_argument(expr, live_func)
             aliases = getattr(self.parser_state, "module_alias_to_actual", {})
             actual = aliases.get(base_name, base_name)
             callee_name = HW_FUNC_NAME(actual, attr_name)
@@ -6790,12 +6961,7 @@ class FuncElaborator:
             # own `step` would otherwise resolve to the top file's same-named
             # `step` (a stub at that point, or the wrong hardware).
             bound = self.module_globals.get(callee_name)
-            if bound in (
-                _pypeline_mod.hs_xfer,
-                _pypeline_mod.hs_stall,
-                _pypeline_mod.hs_waiting,
-                _pypeline_mod.hs_idle,
-            ):
+            if bound in _HS_FUNCS:
                 return self._elab_hs_call(expr, bound)
 
             def _bound_entry(key):
@@ -6826,7 +6992,6 @@ class FuncElaborator:
                 # Not in table — check if it's a live callable (factory closure etc.)
                 live_func = self.module_globals.get(callee_name)
                 if live_func is not None and callable(live_func):
-                    self._reject_untyped_argument(expr, live_func)
                     callee_def = self._elaborate_live_func(callee_name, live_func)
                 elif hasattr(builtins, callee_name):
                     # A Python builtin (ord("A"), min(3, 4), len(CONST_LIST)):
@@ -6856,7 +7021,6 @@ class FuncElaborator:
             # subscript/expression callee has no useful name of its own --
             # _elaborate_live_func only uses this as call-site alias text,
             # never as a lookup key, so a generic fallback name is safe.
-            self._reject_untyped_argument(expr, tag_probe)
             callee_name = getattr(tag_probe, "__name__", "func")
             callee_def = self._elaborate_live_func(callee_name, tag_probe)
         elif isinstance(expr.func, ast.Name):
@@ -6887,6 +7051,10 @@ class FuncElaborator:
         # args were wired, leaving keyword-bound inputs undriven and surfacing
         # later as a KeyError in wire_driven_by.)
         parameter_ports = callee_def.pypeline_input_ports
+        self._if_local_call = None
+        self._reject_unmarked_callee(
+            expr, callee_name, callee_def, method_receiver_expr
+        )
         if method_receiver_expr is not None:
             if not callee_def.inputs:
                 raise ElaborationError(
@@ -6974,6 +7142,8 @@ class FuncElaborator:
                     )
                 default_node = ast.copy_location(ast.Constant(value=default), expr)
                 bound_args.append((port_name, default_node))
+        if not (auto_pipeline_call or auto_fsm_call):
+            self._note_callee(expr, method_callable or tag_probe, callee_name)
         for port_name, arg_expr in bound_args:
             if arg_expr is class_receiver:
                 arg_wire, arg_typ = self._elab_class_receiver(
@@ -7029,6 +7199,18 @@ class FuncElaborator:
                 # the instance port map joined e.g. unsigned(8 downto 0) to
                 # an unsigned(15 downto 0) port, which GHDL rejects.
                 port_typ = callee_def.wire_to_c_type.get(port_name)
+                if (
+                    self._if_locals_in(arg_expr)
+                    and _ctype_is_int(arg_typ)
+                    and not _ctype_is_int(port_typ or arg_typ)
+                ):
+                    self._reject_if_constant(
+                        expr, arg_expr, f"an argument for a {port_typ} parameter"
+                    )
+                if self._reads_untyped(arg_expr, arg_wire) and (
+                    _BOOL <= self._untyped_kind(arg_expr, arg_wire)
+                ):
+                    raise self._untyped_error(expr, arg_expr)
                 if (
                     port_typ is not None
                     and port_typ != arg_typ
@@ -7346,6 +7528,7 @@ class FuncElaborator:
         fn = _pypeline._resolve_cast_entry((src_str, dst_str))
         if fn is not None:
             callee_name = getattr(fn, "__name__", "cast")
+            self._note_callee(expr, fn, callee_name)
             callee_def = self._elaborate_live_func(callee_name, fn)
             input_ports = [(callee_def.inputs[0], arg_wire, src_str)]
             return self._elab_submodule_instance(
@@ -7959,6 +8142,7 @@ class FuncElaborator:
                 f"Registered operator impl {func!r} is not callable"
                 f" (at {_loc_str(self.src_file, expr)})"
             )
+        self._note_callee(expr, func, func.__name__)
         return self._elaborate_live_func(func.__name__, func)
 
     def _top_level_func_key(self, func_for_source):
@@ -8356,7 +8540,11 @@ class FuncElaborator:
             # The table key from the start, not the def name: global wires
             # record their users (used_in_funcs) under it while elaborating
             elab.logic.func_name = key
-            logic = elab.elaborate()
+            try:
+                logic = elab.elaborate()
+            except Exception as error:
+                self._reject_unbuildable_callee(func, error)
+                raise
         finally:
             _active_scopes.pop()
             _pypeline._pop_scoped_registrations(scope[1])

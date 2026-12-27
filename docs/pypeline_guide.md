@@ -744,7 +744,7 @@ all the values need one type:
   `uint3_t`. Assigning a wider value to `k` afterwards is a build error.
 
 When a constant is among the values, nothing you wrote gives the local a width. You can
-assign it, return it, pass it to a function, cast it, test or compare it, add to it, index
+assign it, return it, pass it to an `@hw_func`, cast it, test or compare it, add to it, index
 an array with it, and use it in `a & k`, `a | k` and `a ^ k`. These have the same result
 whatever its width. Anything else can depend on the width (`k - 1`, `k << 2`, `a >> k`,
 `~k`, `k[0]`, `k | 8`, printing it), so the build stops and asks you to declare the local.
@@ -755,6 +755,14 @@ What only Python can compute needs a constant, so it can't use such a local eith
 position, or a type or function that `k` chooses (`make_uint_t(k)(x)`). Declaring the local
 doesn't help there. The build error names the local and the line, and says to write the
 operation in each branch, where the value is a constant.
+
+Any local first assigned this way, signals included, can only be passed to a function
+marked with [`@hw_func`](#hw_func) (or `@MAIN`), and so can a local first assigned from
+one. The functions that one calls need the mark too. Without it, native simulation
+doesn't convert arguments and results to their types, as hardware does. The build error
+names the function to mark. Native simulation doesn't convert `True`, `False` or a
+comparison such as `k == 3` for any function, so passing one is an error as well: declare
+the local, or cast the argument.
 
 Declaring the local before the statement (`result: int32_t` or `result: int32_t = x`, as
 above) sets its type yourself and lifts these rules. The build error says so. Native

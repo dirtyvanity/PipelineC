@@ -61,7 +61,17 @@ def doubled(value: uint8_t) -> uint8_t:
 
 
 @hw_func
-def compute(c0: uint1_t, c1: uint1_t, a: uint8_t, s: int8_t) -> int16_t[14]:
+def shifted(value: uint16_t) -> uint16_t:
+    return value << 6
+
+
+@hw_func
+def low_bits(value: uint2_t) -> uint8_t:
+    return value + 1
+
+
+@hw_func
+def compute(c0: uint1_t, c1: uint1_t, a: uint8_t, s: int8_t) -> int16_t[16]:
     k = 1 if c0 else 0
     n = -3 if c1 else 4
     carry = False
@@ -77,7 +87,7 @@ def compute(c0: uint1_t, c1: uint1_t, a: uint8_t, s: int8_t) -> int16_t[14]:
         chosen = k
     else:
         chosen = 0
-    results: int16_t[14]
+    results: int16_t[16]
     results[0] = k + 300
     results[1] = a + k + 1
     results[2] = copy + late
@@ -92,11 +102,14 @@ def compute(c0: uint1_t, c1: uint1_t, a: uint8_t, s: int8_t) -> int16_t[14]:
     results[11] = uint1_t(not (n + 3))
     results[12] = uint8_t(n) - a
     results[13] = doubled(k)
+    # The parameter's type decides, wider or narrower than the constants need
+    results[14] = shifted(k)
+    results[15] = low_bits(n)
     return results
 
 
 @hw_func
-def compute_declared(c0: uint1_t, c1: uint1_t, a: uint8_t, s: int8_t) -> int16_t[14]:
+def compute_declared(c0: uint1_t, c1: uint1_t, a: uint8_t, s: int8_t) -> int16_t[16]:
     """What compute returns, through locals declared before each `if`."""
     k: int16_t = 0
     n: int16_t = 4
@@ -110,7 +123,7 @@ def compute_declared(c0: uint1_t, c1: uint1_t, a: uint8_t, s: int8_t) -> int16_t
         late = k
         chosen = k
     low: uint8_t = n
-    results: int16_t[14]
+    results: int16_t[16]
     results[0] = k + 300
     results[1] = a_wide + k + 1
     results[2] = k + late
@@ -132,6 +145,8 @@ def compute_declared(c0: uint1_t, c1: uint1_t, a: uint8_t, s: int8_t) -> int16_t
     results[11] = c1
     results[12] = low - a
     results[13] = k * 2
+    results[14] = k * 64
+    results[15] = uint2_t(n) + 1
     return results
 
 
@@ -247,7 +262,7 @@ def main():
     sim_assert(entry == 40, "constant both arms agree on")
     sim_assert(total == want_total, "arithmetic")
     sim_assert(last == want_last, "loop in a helper")
-    for i in range(14):
+    for i in range(16):
         sim_print(f"computed[{i}]={computed[i]}", debug=True)
         sim_assert(computed[i] == want_computed[i], "expressions of constants")
     if count == 15:

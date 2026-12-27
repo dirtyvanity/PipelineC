@@ -446,6 +446,8 @@ class Logic:
         self.pypeline_input_ports = None
         # Receiver and visible/internal return types of a modifying struct method.
         self.pypeline_method_info = None
+        # A function without @hw_func that this one calls, if any
+        self.pypeline_unmarked_callee = None
         self.outputs = []  # Ordered list of outputs ["return"]
         self.state_regs = {}  # name -> variable info
         self.write_only_global_wires = {}  # name -> variable info (from list of global vars)
@@ -650,6 +652,7 @@ class Logic:
         method_info = getattr(self, "pypeline_method_info", None)
         if method_info is not None:
             rv.pypeline_method_info = dict(method_info)
+        rv.pypeline_unmarked_callee = getattr(self, "pypeline_unmarked_callee", None)
         rv.outputs = self.outputs[:]  # ["return"]
         rv.state_regs = dict(
             self.state_regs

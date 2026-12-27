@@ -28,6 +28,8 @@ TMP = tempfile.mkdtemp(prefix="if_branch_local_error_")
 SYN.SYN_OUTPUT_DIRECTORY = os.path.join(TMP, "syn_out")
 
 PRELUDE = """\
+import functools
+from enum import IntEnum
 from typing import NamedTuple
 from pypeline import (
     MAIN,
@@ -71,12 +73,64 @@ def half(v):
     return v // 2
 
 
+def quarter(v: "int") -> int:
+    return v // 4
+
+
 def make_add(n):
     @hw_func
     def add(x: uint8_t) -> uint8_t:
         return x + n
 
     return add
+
+
+def shifted(v: uint16_t) -> uint16_t:
+    return v << 6
+
+
+def narrowed(v: uint8_t) -> uint4_t:
+    return v + 9
+
+
+def first(v: uint8_t[2]) -> uint8_t:
+    return v[0]
+
+
+@hw_func
+def minus_9(v: uint8_t) -> uint16_t:
+    return v - 9
+
+
+@hw_func
+def calls_shifted(v: uint8_t) -> uint16_t:
+    return shifted(v)
+
+
+@hw_func
+def calls_deeper(v: uint8_t) -> uint16_t:
+    return calls_shifted(v) + 1
+
+
+@functools.wraps(minus_9)
+def wrapped(v):
+    return minus_9(v + 1)
+
+
+def make_table_read():
+    @hw_func
+    def table_read(v: uint8_t) -> uint8_t:
+        return TABLE[v]
+
+    return table_read
+
+
+table_read = make_table_read()
+
+
+class Plain(IntEnum):
+    A = 1
+    B = 2
 
 
 @struct
@@ -89,6 +143,10 @@ class two_t(NamedTuple):
     x: uint8_t
 
 
+def add_two(x: two_t, y: two_t) -> uint4_t:
+    return x.x + y.x
+
+
 @hw_func
 def flip(x: uint4_t, y: uint4_t) -> uint8_t:
     return x ^ y
@@ -96,6 +154,7 @@ def flip(x: uint4_t, y: uint4_t) -> uint8_t:
 
 register_operator("PLUS", uint4_t, uint4_t, flip)
 register_operator("LT", uint4_t, uint4_t, flip)
+register_operator("PLUS", two_t, two_t, add_two)
 
 
 @MAIN
@@ -468,6 +527,7 @@ def test_constant_that_a_condition_chooses():
         ("sum([k, 1])", argument),
         ("half(k)", argument),
         ("half(v=k)", argument),
+        ("quarter(k)", argument),
         ("make_uint_t(k)(a)", callee),
         ("make_add(k)(a)", callee),
         ("[abs, make_add(3)][k // 8](a)", callee),
@@ -499,6 +559,83 @@ def test_constant_that_a_condition_chooses():
             f"constant_statement.py:{FIRST_LINE + line}): {role} must be",
             "chooses the value of '",
         )
+
+
+def test_function_that_native_simulation_does_not_convert_for():
+    # Native simulation runs a function without @hw_func as plain Python: shifted(k) is
+    # 192 for a k of 3 there, however few bits hold it, and
+    # narrowed(k) can be more than its uint4_t
+    chosen = "k = 4\nif c:\n    k = 3\n"
+    unmarked = "isn't marked with @hw_func"
+    for lines, called in (
+        ("return shifted(k)", "'shifted'"),
+        ("return shifted(v=k)", "'shifted'"),
+        ("return shifted(k + 1)", "'shifted'"),
+        ("return shifted(a + k)", "'shifted'"),
+        ("return shifted(uint16_t(k))", "'shifted'"),
+        ("return narrowed(k)", "'narrowed'"),
+        ("return first([k, a])", "'first'"),
+        ("return shifted(k) if d else a", "'shifted'"),
+        ("shifted(k)\nreturn a", "'shifted'"),
+        ("copy = k\nreturn shifted(copy)", "'shifted'"),
+        ("return shifted(minus_9(k))", "'shifted'"),
+        ("n = minus_9(k)\nreturn narrowed(n)", "'narrowed'"),
+        ("n, m = minus_9(k), a\nreturn narrowed(n)", "'narrowed'"),
+        ("pair = two_t(x=k)\nreturn shifted(pair.x)", "'shifted'"),
+        ("pair = two_t(x=k)\nreturn pair + pair", "'add_two'"),
+        ("return calls_shifted(k)", "'calls_shifted', which calls 'shifted'"),
+        ("return calls_deeper(k)", "'calls_deeper', which calls 'shifted'"),
+    ):
+        name = called.split("'")[-2]
+        check_error(
+            "unmarked",
+            f"{chosen}{lines}",
+            f"in func 'top' ({os.path.join(TMP, 'unmarked.py')}:",
+            f" to {called}. '{name}' {unmarked}",
+            f"Mark '{name}' with @hw_func.",
+        )
+    # With a signal among the values too, and with only signals
+    for lines in ("k = 4\nif c:\n    k = a", "k = a if c else uint8_t(w)"):
+        check_error("unmarked_signal", f"{lines}\nreturn shifted(k)", unmarked)
+    # Under the same condition the call is as wrong, and in the arm it is a constant
+    check_error(
+        "unmarked_later", f"{chosen}if c:\n    a = shifted(k)\nreturn a", unmarked
+    )
+    parse("unmarked_in_arm", "k = 4\nif c:\n    k = 3\n    a = shifted(k)\nreturn a")
+    # The user's own type makes it an ordinary signal
+    parse("unmarked_declared", "k: uint16_t = 4\nif c:\n    k = 3\nreturn shifted(k)")
+    # What the mark was copied to, or a body that only Python can run
+    check_error(
+        "wrapped", f"{chosen}return wrapped(k)", "each argument of a Python function"
+    )
+    check_error(
+        "table_read",
+        f"{chosen}return table_read(k)",
+        "hardware can't be built for 'table_read' (",
+        "TABLE",
+        "chooses the value of 'k'",
+    )
+
+
+def test_bool_that_no_call_converts():
+    # Native simulation converts an int argument, but not a bool or an IntEnum
+    for lines, arg in (
+        ("k = False\nif c:\n    k = True", "k"),
+        ("k = 4\nif c:\n    k = 3", "k == 3"),
+        ("k = 4\nif c:\n    k = 3", "not k"),
+        ("k = 4\nif c:\n    k = 3", "(k == 3) & (k < 4)"),
+        ("k = False\nif c:\n    k = True", "k and d"),
+        ("k = Plain.A\nif c:\n    k = Plain.B", "k"),
+    ):
+        check_error(
+            "bool",
+            f"{lines}\nreturn minus_9({arg})",
+            f"The value of 'minus_9({arg})' in func 'top'",
+            "can depend on the type of 'k'",
+            "'k: <type>'",
+        )
+        parse("bool_cast", f"{lines}\nreturn minus_9(uint8_t({arg}))")
+    parse("bool_declared", "k: uint1_t = 0\nif c:\n    k = True\nreturn minus_9(k)")
 
 
 def test_operator_that_the_design_registers():
